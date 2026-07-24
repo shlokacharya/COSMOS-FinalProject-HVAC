@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ESP32 Live Temperature Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+<style>
+  body {
+    font-family: -apple-system, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+    margin: 0;
+    padding: 24px;
+  }
+  h1 { font-size: 1.4rem; margin-bottom: 4px; }
+  .subtitle { color: #94a3b8; margin-bottom: 20px; font-size: 0.9rem; }
+  .controls {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 20px;
+    flex-wrap: wrap;
+  }
+  input {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    padding: 8px 12px;
+    border-radius: 6px;
+    font-size: 0.95rem;
+    flex: 1;
+    min-width: 180px;
+  }
+  button {
+    background: #3b82f6;
+    color: white;
+    border: none;
+    padding: 8px 18px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.95rem;
+  }
+  button:hover { background: #2563eb; }
+  .status {
+    font-size: 0.85rem;
+    margin-bottom: 16px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    display: inline-block;
+  }
+  .status.connected { background: #064e3b; color: #6ee7b7; }
+  .status.disconnected { background: #450a0a; color: #fca5a5; }
+  .cards {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 24px;
+    flex-wrap: wrap;
+  }
+  .card {
+    background: #1e293b;
+    border-radius: 10px;
+    padding: 16px 24px;
+    min-width: 140px;
+  }
+  .card .label { font-size: 0.8rem; color: #94a3b8; }
+  .card .value { font-size: 1.8rem; font-weight: 600; margin-top: 4px; }
+  .chart-container {
+    background: #1e293b;
+    border-radius: 10px;
+    padding: 16px;
+  }
+</style>
+</head>
+<body>
+
+  <h1>ESP32 Live Temperature Dashboard</h1>
+  <div class="subtitle">Reads live data from your ESP32's local web server (same WiFi network required)</div>
+
+  <div class="controls">
+    <input id="ipInput" type="text" placeholder="Enter ESP32 IP address, e.g. 192.168.1.42" />
+    <button onclick="startTracking()">Connect</button>
+    <button onclick="stopTracking()">Stop</button>
+    <button onclick="downloadCSV()">Download CSV</button>
+    <button onclick="clearData()">Clear Data</button>
+  </div>
+
+  <div id="statusBox" class="status disconnected">Not connected</div>
+
+  <div class="cards">
+    <div class="card">
+      <div class="label">Temperature</div>
+      <div class="value" id="tempValue">-- °C</div>
+    </div>
+    <div class="card">
+      <div class="label">Humidity</div>
+      <div class="value" id="humValue">-- %</div>
+    </div>
+    <div class="card">
+      <div class="label">Readings Logged</div>
+      <div class="value" id="countValue">0</div>
+    </div>
+  </div>
+
+  <div class="chart-container">
+    <canvas id="liveChart" height="90"></canvas>
+  </div>
+
+<script>
+let chart;
+let pollInterval = null;
+let fullHistory = [];   // keeps EVERY reading for the whole session, no cap
+
+function initChart() {
+  const ctx = document.getElementById('liveChart').getContext('2d');
+  chart = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: [],
+      datasets: [
+        {
+          label: 'Temperature (°C)',
+          data: [],
+          borderColor: '#f97316',
+          backgroundColor: 'rgba(249,115,22,0.1)',
+          tension: 0.3,
+          yAxisID: 'y'
+        },
+        {
+          label: 'Humidity (%)',
+          data: [],
+          borderColor: '#38bdf8',
+          backgroundColor: 'rgba(56,189,248,0.1)',
+          tension: 0.3,
+          yAxisID: 'y1'
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      animation: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        y: {
+          type: 'linear',
+          position: 'left',
+          title: { display: true, text: '°C', color: '#e2e8f0' },
+          ticks: { color: '#94a3b8' },
+          grid: { color: '#334155' }
+        },
+        y1: {
+          type: 'linear',
+          position: 'right',
+          title: { display: true, text: '%', color: '#e2e8f0' },
+          ticks: { color: '#94a3b8' },
+          grid: { drawOnChartArea: false }
+        },
+        x: {
+          ticks: { color: '#94a3b8' },
+          grid: { color: '#334155' }
+        }
+      },
+      plugins: {
+        legend: { labels: { color: '#e2e8f0' } }
+      }
+    }
+  });
+}
+
+async function fetchData(ip) {
+  try {
+    const res = await fetch(`http://${ip}/data`);
+    if (!res.ok) throw new Error('Bad response');
+    const json = await res.json();
+
+    document.getElementById('statusBox').textContent = 'Connected to ' + ip;
+    document.getElementById('statusBox').className = 'status connected';
+
+    document.getElementById('tempValue').textContent = json.temperature_C.toFixed(1) + ' °C';
+    document.getElementById('humValue').textContent = json.humidity_pct.toFixed(1) + ' %';
+
+    const label = json.time_s + 's';
+    chart.data.labels.push(label);
+    chart.data.datasets[0].data.push(json.temperature_C);
+    chart.data.datasets[1].data.push(json.humidity_pct);
+
+    fullHistory.push({
+      time_s: json.time_s,
+      temperature_C: json.temperature_C,
+      humidity_pct: json.humidity_pct
+    });
+
+    chart.update();
+    document.getElementById('countValue').textContent = fullHistory.length;
+
+  } catch (err) {
+    document.getElementById('statusBox').textContent = 'Connection failed -- check IP address and WiFi network';
+    document.getElementById('statusBox').className = 'status disconnected';
+  }
+}
+
+function startTracking() {
+  const ip = document.getElementById('ipInput').value.trim();
+  if (!ip) {
+    alert('Enter your ESP32 IP address first (shown in Arduino Serial Monitor after it connects to WiFi).');
+    return;
+  }
+  if (pollInterval) clearInterval(pollInterval);
+  fetchData(ip);
+  pollInterval = setInterval(() => fetchData(ip), 2000); // poll every 2 seconds
+}
+
+function stopTracking() {
+  if (pollInterval) clearInterval(pollInterval);
+  pollInterval = null;
+  document.getElementById('statusBox').textContent = 'Stopped';
+  document.getElementById('statusBox').className = 'status disconnected';
+}
+
+function downloadCSV() {
+  if (fullHistory.length === 0) {
+    alert('No data collected yet.');
+    return;
+  }
+  let csv = 'time_s,temperature_C,humidity_pct\n';
+  fullHistory.forEach(row => {
+    csv += `${row.time_s},${row.temperature_C},${row.humidity_pct}\n`;
+  });
+
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'esp32_sensor_log.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function clearData() {
+  if (!confirm('Clear all collected data? This cannot be undone.')) return;
+  fullHistory = [];
+  chart.data.labels = [];
+  chart.data.datasets[0].data = [];
+  chart.data.datasets[1].data = [];
+  chart.update();
+  document.getElementById('countValue').textContent = '0';
+}
+
+initChart();
+</script>
+
+</body>
+</html>
