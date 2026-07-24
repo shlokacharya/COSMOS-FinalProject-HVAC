@@ -1,72 +1,72 @@
 /*
-  Bayesian HVAC arrival predictor for an ESP32
+  Two-room Bayesian HVAC controller for an ESP32
 
-  What this prototype does
-  ------------------------
-  1. Compresses one 24-hour weekday into 48 seconds.
-  2. Divides each day into 48 half-hour time slots.
-  3. Learns the probability of at least one arrival in every slot using a
-     Beta-Bernoulli Bayesian model.
-  4. Uses the first 10 simulated weekdays (two Monday-Friday weeks) as the
-     initial learning phase.
-  5. Continues learning afterward with a forgetting factor, so recent behavior
-     slowly becomes more important than old behavior.
-  6. Simulates starting the AC when a future arrival probability exceeds a
-     threshold.
-  7. Simulates turning the AC off three hours after the latest check-in.
-  8. Simulates turning the AC off 30 minutes after an unconfirmed pre-start.
-  9. Hosts a live probability chart over an ESP32 Wi-Fi access point.
+  One MFRC522 reader accepts two authorized cards:
+    Person A card -> Room 1
+    Person B card -> Room 2
 
-  An authorized MFRC522 card scan supplies each real check-in.
+  Each room has its own 5-day x 48-slot Bayesian arrival model. A card scan
+  updates only that room's model and holds that room active for three simulated
+  hours. After the initial two-week learning phase, each room can also become
+  active for a 30-minute pre-start when its own probability exceeds the common
+  threshold.
 
-  Required libraries
-  ------------------
-  WiFi, WebServer, Preferences, and SPI are included with the Espressif ESP32
-  Arduino board package. Install the MFRC522 library from Arduino Library
-  Manager.
+  Airflow servo positions:
+    Room 1 only -> 135 degrees
+    Room 2 only -> 45 degrees
+    Both rooms  -> 90 degrees
+    AC off      -> 90-degree parked position
+
+  The AC itself remains simulated and is reported in Serial Monitor and on the
+  browser dashboard. The MFRC522 and servo are physical devices.
 */
 
 #include <SPI.h>
 #include <MFRC522.h>
+#include <ESP32Servo.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
 
 // ---------------------------------------------------------------------------
-// Simulation configuration
+// Simulation and room configuration
 // ---------------------------------------------------------------------------
 
-// One simulated day lasts 48 real seconds. Therefore:
-//   1 real second       = 30 simulated minutes
-//   1 real hour         = 2 simulated seconds
-//   3 real hours        = 6 simulated seconds
+constexpr uint8_t ROOM_COUNT = 2;
+constexpr uint8_t ROOM_1 = 0;
+constexpr uint8_t ROOM_2 = 1;
+
+const char *ROOM_NAMES[ROOM_COUNT] = {"Room 1", "Room 2"};
+
+// One simulated day is 48 real seconds:
+//   one 30-minute slot = 1 real second
+//   one simulated hour = 2 real seconds
 constexpr uint32_t REAL_MILLISECONDS_PER_SLOT = 1000;
 constexpr uint16_t MINUTES_PER_SLOT = 30;
 constexpr uint8_t SLOTS_PER_DAY = 48;
 constexpr uint8_t WEEKDAY_COUNT = 5;
 constexpr uint16_t INITIAL_TRAINING_DAYS = 10;
 
-// AC control times are stated in simulated minutes.
-constexpr uint16_t RFID_AC_HOLD_MINUTES = 180;       // Three hours
-constexpr uint16_t PRESTART_HOLD_MINUTES = 30;       // Thirty minutes
+constexpr uint16_t RFID_ROOM_HOLD_MINUTES = 180;
+constexpr uint16_t PRESTART_HOLD_MINUTES = 30;
 
-// Direct Wi-Fi network hosted by the ESP32 for the live chart.
-const char *ACCESS_POINT_NAME = "HVAC-Bayesian-Demo";
-const char *ACCESS_POINT_PASSWORD = "hvacdemo";
+const char *WEEKDAY_NAMES[WEEKDAY_COUNT] = {
+  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"
+};
 
 // ---------------------------------------------------------------------------
-// One MFRC522 RFID reader
+// One MFRC522 reader
 // ---------------------------------------------------------------------------
 
-// MFRC522 pin labels and ESP32 connections:
-//   SDA/SS -> GPIO 21
-//   SCK    -> GPIO 18
-//   MOSI   -> GPIO 23
-//   MISO   -> GPIO 19
-//   IRQ    -> not connected
-//   GND    -> GND
-//   RST    -> GPIO 22
-//   3.3V   -> 3.3V (do not power the MFRC522 from 5V)
+// MFRC522 -> ESP32:
+//   SDA/SS  -> GPIO 21
+//   SCK     -> GPIO 18
+//   MOSI    -> GPIO 23
+//   MISO    -> GPIO 19
+//   IRQ     -> not connected
+//   GND     -> GND
+//   RST     -> GPIO 22
+//   3.3V    -> 3.3V
 constexpr uint8_t RFID_SS_PIN = 21;
 constexpr uint8_t RFID_RST_PIN = 22;
 constexpr uint8_t RFID_SCK_PIN = 18;
@@ -75,17 +75,16 @@ constexpr uint8_t RFID_MOSI_PIN = 23;
 
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 
-// These are the two cards from the supplied RFID program. Add or replace rows
-// here when another card should be authorized. UID text must use uppercase
-// hexadecimal byte pairs separated by spaces.
 struct AuthorizedCard {
   const char *name;
   const char *uid;
+  uint8_t room;
 };
 
+// Person A is assigned to Room 1 and Person B is assigned to Room 2.
 const AuthorizedCard AUTHORIZED_CARDS[] = {
-  {"Person A", "69 28 EE 1F"},
-  {"Person B", "E5 5C 71 9E"}
+  {"Person A", "69 28 EE 1F", ROOM_1},
+  {"Person B", "E5 5C 71 9E", ROOM_2}
 };
 
 constexpr size_t AUTHORIZED_CARD_COUNT =
@@ -94,15 +93,25 @@ constexpr size_t AUTHORIZED_CARD_COUNT =
 String lastRfidUid;
 bool rfidCardRemoved = true;
 uint32_t lastRfidScanMs = 0;
-constexpr uint32_t RFID_SCAN_COOLDOWN_MS = 2000;
+constexpr uint32_t SAME_CARD_COOLDOWN_MS = 2000;
 
 // ---------------------------------------------------------------------------
-// Bayesian model configuration
+// Airflow servo
 // ---------------------------------------------------------------------------
 
-// The prior says that, before seeing data, an arbitrary half-hour slot has a
-// 5% chance of containing at least one arrival. The strength of 4 means this
-// prior has about as much influence as four observations.
+// Change this if GPIO 25 is unavailable on your ESP32 board.
+constexpr uint8_t SERVO_SIGNAL_PIN = 25;
+constexpr uint8_t SERVO_ROOM_2_ANGLE = 45;
+constexpr uint8_t SERVO_BOTH_ROOMS_ANGLE = 90;
+constexpr uint8_t SERVO_ROOM_1_ANGLE = 135;
+
+Servo airflowServo;
+int currentServoAngle = -1;
+
+// ---------------------------------------------------------------------------
+// Bayesian model
+// ---------------------------------------------------------------------------
+
 constexpr float PRIOR_PROBABILITY = 0.05F;
 constexpr float PRIOR_STRENGTH = 4.0F;
 constexpr float PRIOR_ALPHA = PRIOR_PROBABILITY * PRIOR_STRENGTH;
@@ -112,36 +121,34 @@ constexpr float DEFAULT_FORGETTING_FACTOR = 0.90F;
 constexpr float DEFAULT_START_THRESHOLD = 0.20F;
 constexpr uint16_t DEFAULT_PRESTART_LEAD_MINUTES = 30;
 
-const char *WEEKDAY_NAMES[WEEKDAY_COUNT] = {
-  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"
-};
-
-// ---------------------------------------------------------------------------
-// Persistent model data
-// ---------------------------------------------------------------------------
-
-// Alpha stores arrival evidence and beta stores no-arrival evidence. There is
-// one pair for every weekday and every half-hour time slot.
 struct SavedModel {
   uint32_t magic;
   uint16_t version;
   uint16_t completedDays;
-  float alpha[WEEKDAY_COUNT][SLOTS_PER_DAY];
-  float beta[WEEKDAY_COUNT][SLOTS_PER_DAY];
+  float alpha[ROOM_COUNT][WEEKDAY_COUNT][SLOTS_PER_DAY];
+  float beta[ROOM_COUNT][WEEKDAY_COUNT][SLOTS_PER_DAY];
   float forgettingFactor;
   float startThreshold;
   uint16_t prestartLeadMinutes;
 };
 
-constexpr uint32_t MODEL_MAGIC = 0x48564143;  // ASCII-like marker: HVAC
-constexpr uint16_t MODEL_VERSION = 1;
+constexpr uint32_t MODEL_MAGIC = 0x48564143;
+constexpr uint16_t MODEL_VERSION = 2;
 
 SavedModel model;
 Preferences preferences;
 
 // ---------------------------------------------------------------------------
-// Runtime state
+// Runtime demand and dashboard state
 // ---------------------------------------------------------------------------
+
+struct RoomRuntime {
+  uint64_t rfidUntilMinute;
+  uint64_t prestartUntilMinute;
+  int64_t lastPrestartForecastSlot;
+};
+
+RoomRuntime roomRuntime[ROOM_COUNT];
 
 WebServer server(80);
 String serialInput;
@@ -149,139 +156,183 @@ String serialInput;
 uint32_t simulationStartedAtMs = 0;
 uint64_t activeAbsoluteSlot = 0;
 
-// A successful slot is updated as soon as an authorized RFID card is scanned,
-// so the live chart moves immediately. This flag prevents a second update at
-// slot end.
-bool activeSlotAlreadyObserved = false;
+// A half-hour slot must receive one yes/no result for each room.
+bool activeSlotObserved[ROOM_COUNT] = {false, false};
 
-enum class AcReason : uint8_t {
-  NONE,
-  PRESTART,
-  RFID
-};
+int8_t lastCheckinDay[ROOM_COUNT] = {-1, -1};
+int8_t lastCheckinSlot[ROOM_COUNT] = {-1, -1};
 
 bool acIsOn = false;
-AcReason acReason = AcReason::NONE;
-uint64_t acOffAtSimulatedMinute = 0;
-
-// Prevents the same forecast slot from repeatedly pre-starting the AC after a
-// no-show timeout.
-int64_t lastPrestartForecastSlot = -1;
-
-int8_t lastCheckinDay = -1;
-int8_t lastCheckinSlot = -1;
 
 // ---------------------------------------------------------------------------
-// Dashboard page
+// Dashboard
 // ---------------------------------------------------------------------------
 
-// The chart uses the browser's built-in Canvas API, so it does not need an
-// internet connection or an external JavaScript chart library.
 const char DASHBOARD_HTML[] PROGMEM = R"HTML(
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Bayesian HVAC predictor</title>
+  <title>Two-room Bayesian HVAC</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg: #10141c;
-      --surface: #19212d;
-      --surface-2: #222d3c;
-      --text: #ecf2f8;
-      --muted: #aab7c6;
-      --grid: #394657;
-      --series: #5ca9ff;
-      --neighbor: #f0b44d;
-      --event: #62d6a2;
-      --danger: #ff7b72;
+      --bg:#10141c; --surface:#19212d; --surface2:#222d3c;
+      --text:#ecf2f8; --muted:#aab7c6; --grid:#394657;
+      --room1:#62d6a2; --room2:#5ca9ff; --now:#ff7b72;
+      --air:#8ee9ff; --duct:#334155; --metal:#d8e2ee;
     }
-    * { box-sizing: border-box; }
+    * { box-sizing:border-box; }
     body {
-      margin: 0;
-      padding: 20px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin:0; padding:20px; background:var(--bg); color:var(--text);
+      font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
     }
-    main { width: min(1100px, 100%); margin: 0 auto; }
-    h1 { margin: 0 0 4px; font-size: clamp(1.4rem, 4vw, 2rem); font-weight: 600; }
-    .subtitle { margin: 0 0 18px; color: var(--muted); }
+    main { width:min(1100px,100%); margin:0 auto; }
+    h1 { margin:0 0 4px; font-size:clamp(1.4rem,4vw,2rem); }
+    .subtitle { margin:0 0 18px; color:var(--muted); }
     .status-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-      gap: 10px;
-      margin-bottom: 14px;
+      display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+      gap:10px; margin-bottom:14px;
     }
     .card {
-      background: var(--surface);
-      border: 1px solid var(--grid);
-      border-radius: 12px;
-      padding: 12px 14px;
+      background:var(--surface); border:1px solid var(--grid);
+      border-radius:12px; padding:12px 14px;
     }
-    .label { color: var(--muted); font-size: .8rem; margin-bottom: 4px; }
-    .value { font-size: 1.05rem; font-weight: 600; }
+    .label { color:var(--muted); font-size:.8rem; margin-bottom:4px; }
+    .value { font-size:1.02rem; font-weight:600; }
     .toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 8px;
+      display:flex; flex-wrap:wrap; align-items:center;
+      justify-content:space-between; gap:10px; margin-bottom:8px;
     }
     select {
-      color: var(--text);
-      background: var(--surface-2);
-      border: 1px solid var(--grid);
-      border-radius: 8px;
-      padding: 7px 10px;
+      color:var(--text); background:var(--surface2); border:1px solid var(--grid);
+      border-radius:8px; padding:7px 10px;
     }
-    .chart-wrap { position: relative; width: 100%; }
-    canvas { display: block; width: 100%; height: 360px; }
-    .legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: .82rem; }
-    .key { display: inline-flex; align-items: center; gap: 6px; }
-    .swatch { width: 11px; height: 11px; border-radius: 3px; background: var(--series); }
-    .swatch.neighbor { background: var(--neighbor); }
-    .swatch.event { background: var(--event); }
-    #connection { color: var(--muted); font-size: .85rem; }
-    @media (max-width: 560px) {
-      body { padding: 12px; }
-      canvas { height: 300px; }
+    canvas { display:block; width:100%; height:360px; }
+    .legend { display:flex; flex-wrap:wrap; gap:16px; color:var(--muted); font-size:.84rem; }
+    .key { display:inline-flex; align-items:center; gap:6px; }
+    .line { width:18px; height:3px; border-radius:2px; background:var(--room1); }
+    .line.room2 { background:var(--room2); }
+    .line.now { background:var(--now); }
+    .vent-card { margin-bottom:14px; overflow:hidden; }
+    .vent-heading {
+      display:flex; flex-wrap:wrap; justify-content:space-between;
+      align-items:baseline; gap:8px; margin-bottom:4px;
     }
+    .vent-heading h2 { margin:0; font-size:1.05rem; }
+    .vent-heading span { color:var(--muted); font-size:.85rem; }
+    .vent-diagram { display:block; width:100%; height:auto; max-height:320px; }
+    .room-box { fill:var(--surface2); stroke:var(--grid); stroke-width:2; }
+    .room-box.active-room1 { stroke:var(--room1); }
+    .room-box.active-room2 { stroke:var(--room2); }
+    .room-label { fill:var(--text); font:600 20px system-ui,sans-serif; }
+    .room-status { fill:var(--muted); font:14px system-ui,sans-serif; }
+    .duct-body { fill:var(--duct); stroke:var(--grid); stroke-width:2; }
+    .flow-path {
+      fill:none; stroke:var(--grid); stroke-width:12; stroke-linecap:round;
+      stroke-dasharray:10 14; opacity:.45;
+    }
+    .flow-path.room1-flow.flowing { stroke:var(--room1); opacity:1; animation:airMove .65s linear infinite; }
+    .flow-path.room2-flow.flowing { stroke:var(--room2); opacity:1; animation:airMove .65s linear infinite; }
+    .servo-hub { fill:var(--metal); stroke:var(--bg); stroke-width:3; }
+    .servo-vane {
+      stroke:var(--metal); stroke-width:14; stroke-linecap:round;
+      filter:url(#ventGlow); transition:transform .35s ease;
+    }
+    .fan-ring { fill:var(--surface2); stroke:var(--air); stroke-width:3; }
+    .fan-blade { fill:var(--air); opacity:.85; }
+    .fan-rotor { transform-origin:450px 226px; }
+    .fan-rotor.running { animation:fanSpin .8s linear infinite; }
+    .ac-label { fill:var(--text); font:600 14px system-ui,sans-serif; }
+    .angle-readout { fill:var(--air); font:600 15px system-ui,sans-serif; }
+    @keyframes airMove { to { stroke-dashoffset:-48; } }
+    @keyframes fanSpin { to { transform:rotate(360deg); } }
+    @media (prefers-reduced-motion:reduce) {
+      .flow-path.room1-flow.flowing,
+      .flow-path.room2-flow.flowing,
+      .fan-rotor.running { animation:none; }
+      .servo-vane { transition:none; }
+    }
+    #connection { color:var(--muted); font-size:.85rem; }
+    @media (max-width:560px) { body{padding:12px} canvas{height:300px} }
   </style>
 </head>
 <body>
 <main>
-  <h1>Bayesian HVAC arrival predictor</h1>
-  <p class="subtitle">Live probability of at least one arrival in each half-hour slot</p>
+  <h1>Two-room Bayesian HVAC</h1>
+  <p class="subtitle">Independent arrival probabilities and shared airflow control</p>
 
   <section class="status-grid" aria-label="System status">
-    <div class="card"><div class="label">Simulated time</div><div class="value" id="time">Connecting…</div></div>
-    <div class="card"><div class="label">Model phase</div><div class="value" id="phase">—</div></div>
-    <div class="card"><div class="label">AC state</div><div class="value" id="ac">—</div></div>
-    <div class="card"><div class="label">Start threshold</div><div class="value" id="threshold">—</div></div>
+    <div class="card"><div class="label">Simulated time</div><div class="value" id="time">Connecting...</div></div>
+    <div class="card"><div class="label">AC</div><div class="value" id="ac">-</div></div>
+    <div class="card"><div class="label">Airflow servo</div><div class="value" id="servo">-</div></div>
+    <div class="card"><div class="label">Room 1</div><div class="value" id="room1">-</div></div>
+    <div class="card"><div class="label">Room 2</div><div class="value" id="room2">-</div></div>
+    <div class="card"><div class="label">Learning phase</div><div class="value" id="phase">-</div></div>
+  </section>
+
+  <section class="card vent-card" aria-labelledby="vent-title">
+    <div class="vent-heading">
+      <h2 id="vent-title">Live airflow position</h2>
+      <span id="vent-detail">Waiting for controller...</span>
+    </div>
+    <svg class="vent-diagram" id="vent-diagram" viewBox="0 0 900 300"
+         role="img" aria-label="Live airflow vent diagram">
+      <defs>
+        <filter id="ventGlow" x="-60%" y="-60%" width="220%" height="220%">
+          <feGaussianBlur stdDeviation="4" result="blur"/>
+          <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+
+      <rect id="room1-box" class="room-box" x="30" y="36" width="245" height="112" rx="18"/>
+      <text class="room-label" x="152" y="78" text-anchor="middle">ROOM 1</text>
+      <text class="room-status" id="room1-diagram-status" x="152" y="112" text-anchor="middle">Off</text>
+      <text class="room-status" x="152" y="134" text-anchor="middle">135 degrees</text>
+
+      <rect id="room2-box" class="room-box" x="625" y="36" width="245" height="112" rx="18"/>
+      <text class="room-label" x="748" y="78" text-anchor="middle">ROOM 2</text>
+      <text class="room-status" id="room2-diagram-status" x="748" y="112" text-anchor="middle">Off</text>
+      <text class="room-status" x="748" y="134" text-anchor="middle">45 degrees</text>
+
+      <path class="duct-body" d="M405 284 L405 178 L266 119 L276 81 L450 151 L624 81 L634 119 L495 178 L495 284 Z"/>
+      <path id="room1-flow" class="flow-path room1-flow" d="M450 250 L450 176 Q350 152 242 100"/>
+      <path id="room2-flow" class="flow-path room2-flow" d="M450 250 L450 176 Q550 152 658 100"/>
+
+      <line id="servo-vane" class="servo-vane" x1="450" y1="181" x2="450" y2="105"/>
+      <circle class="servo-hub" cx="450" cy="181" r="15"/>
+      <text id="angle-readout" class="angle-readout" x="450" y="86" text-anchor="middle">90 degrees</text>
+
+      <circle class="fan-ring" cx="450" cy="226" r="37"/>
+      <g id="fan-rotor" class="fan-rotor">
+        <path class="fan-blade" d="M450 223 C443 194 464 187 469 196 C473 204 462 216 450 223Z"/>
+        <path class="fan-blade" d="M453 226 C482 219 489 240 480 245 C472 249 460 238 453 226Z"/>
+        <path class="fan-blade" d="M447 229 C418 236 411 215 420 210 C428 206 440 217 447 229Z"/>
+        <circle class="servo-hub" cx="450" cy="226" r="8"/>
+      </g>
+      <text id="ac-diagram-label" class="ac-label" x="450" y="286" text-anchor="middle">AC OFF</text>
+    </svg>
   </section>
 
   <section class="card">
     <div class="toolbar">
-      <label for="day">Chart weekday: <select id="day">
-        <option value="0">Monday</option>
-        <option value="1">Tuesday</option>
-        <option value="2">Wednesday</option>
-        <option value="3">Thursday</option>
-        <option value="4">Friday</option>
-      </select></label>
-      <span id="connection">Waiting for ESP32…</span>
+      <label for="day">Chart weekday:
+        <select id="day">
+          <option value="0">Monday</option>
+          <option value="1">Tuesday</option>
+          <option value="2">Wednesday</option>
+          <option value="3">Thursday</option>
+          <option value="4">Friday</option>
+        </select>
+      </label>
+      <span id="connection">Waiting for ESP32...</span>
     </div>
-    <div class="chart-wrap">
-      <canvas id="chart" role="img" aria-label="Arrival probability by half-hour time slot"></canvas>
-    </div>
-    <div class="legend" aria-label="Chart legend">
-      <span class="key"><span class="swatch"></span>Probability</span>
-      <span class="key"><span class="swatch neighbor"></span>Neighbor of latest check-in</span>
-      <span class="key"><span class="swatch event"></span>Latest check-in slot</span>
+    <canvas id="chart" role="img" aria-label="Room 1 and Room 2 arrival probability by half-hour"></canvas>
+    <div class="legend">
+      <span class="key"><span class="line"></span>Room 1 probability</span>
+      <span class="key"><span class="line room2"></span>Room 2 probability</span>
+      <span class="key"><span class="line now"></span>Current time</span>
     </div>
   </section>
 </main>
@@ -298,8 +349,30 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
   });
   window.addEventListener('resize', () => lastData && drawChart(lastData));
 
-  function css(name) {
+  function color(name) {
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  function drawSeries(values, strokeColor, width, height, left, top, plotWidth, plotHeight) {
+    const step = plotWidth / 47;
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    values.forEach((probability, slot) => {
+      const x = left + slot * step;
+      const y = top + plotHeight * (1 - probability);
+      if (slot === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    values.forEach((probability, slot) => {
+      const x = left + slot * step;
+      const y = top + plotHeight * (1 - probability);
+      ctx.fillStyle = strokeColor;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    });
   }
 
   function drawChart(data) {
@@ -311,58 +384,43 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
 
     const width = rect.width;
     const height = rect.height;
-    const left = 42;
-    const right = 10;
-    const top = 18;
-    const bottom = 42;
+    const left = 44, right = 12, top = 18, bottom = 42;
     const plotWidth = width - left - right;
     const plotHeight = height - top - bottom;
-    const slotWidth = plotWidth / 48;
 
     ctx.clearRect(0, 0, width, height);
     ctx.font = '12px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
 
-    // Probability grid and vertical axis labels.
     for (let step = 0; step <= 4; step++) {
       const probability = step / 4;
       const y = top + plotHeight * (1 - probability);
-      ctx.strokeStyle = css('--grid');
+      ctx.strokeStyle = color('--grid');
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(left, y);
       ctx.lineTo(left + plotWidth, y);
       ctx.stroke();
-      ctx.fillStyle = css('--muted');
+      ctx.fillStyle = color('--muted');
       ctx.textAlign = 'right';
       ctx.fillText(`${Math.round(probability * 100)}%`, left - 7, y);
     }
 
-    // One bar for each half-hour. The probability supplied by the ESP32 is
-    // already smoothed using the neighboring time slots.
-    data.probabilities.forEach((probability, slot) => {
-      const x = left + slot * slotWidth + 1;
-      const barHeight = Math.max(1, probability * plotHeight);
-      const y = top + plotHeight - barHeight;
-      const latest = data.lastCheckinDay === data.day && slot === data.lastCheckinSlot;
-      const neighbor = data.lastCheckinDay === data.day && Math.abs(slot - data.lastCheckinSlot) === 1;
-      ctx.fillStyle = latest ? css('--event') : neighbor ? css('--neighbor') : css('--series');
-      ctx.fillRect(x, y, Math.max(1, slotWidth - 2), barHeight);
-    });
+    drawSeries(data.roomProbabilities[0], color('--room1'), width, height,
+               left, top, plotWidth, plotHeight);
+    drawSeries(data.roomProbabilities[1], color('--room2'), width, height,
+               left, top, plotWidth, plotHeight);
 
-    // Show a time label every two hours to avoid overcrowding the axis.
+    ctx.fillStyle = color('--muted');
     ctx.textAlign = 'center';
-    ctx.fillStyle = css('--muted');
     for (let slot = 0; slot < 48; slot += 4) {
-      const hour = String(slot / 2).padStart(2, '0');
-      const x = left + (slot + 0.5) * slotWidth;
-      ctx.fillText(`${hour}:00`, x, height - 20);
+      const x = left + slot * (plotWidth / 47);
+      ctx.fillText(`${String(slot / 2).padStart(2,'0')}:00`, x, height - 20);
     }
 
-    // Mark the current half-hour when viewing the current weekday.
     if (data.day === data.currentDay) {
-      const x = left + (data.currentSlot + 0.5) * slotWidth;
-      ctx.strokeStyle = css('--danger');
+      const x = left + data.currentSlot * (plotWidth / 47);
+      ctx.strokeStyle = color('--now');
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(x, top);
@@ -374,11 +432,10 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
   async function refresh() {
     try {
       const requestedDay = Number(daySelect.value);
-      const response = await fetch(`/api/data?day=${requestedDay}`, { cache: 'no-store' });
+      const response = await fetch(`/api/data?day=${requestedDay}`, {cache:'no-store'});
       if (!response.ok) throw new Error('HTTP error');
       const data = await response.json();
 
-      // On first connection, automatically display the current weekday.
       if (!lastData && !userSelectedDay && requestedDay !== data.currentDay) {
         daySelect.value = String(data.currentDay);
         return refresh();
@@ -386,12 +443,42 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
 
       lastData = data;
       document.getElementById('time').textContent = `${data.currentDayName} ${data.simTime}`;
+      document.getElementById('ac').textContent = data.acOn ? 'ON' : 'OFF';
+      document.getElementById('servo').textContent =
+        `${data.servoAngle} degrees - ${data.airflow}`;
+      document.getElementById('room1').textContent =
+        `${data.roomState[0]} - forecast ${Math.round(data.forecastProbability[0] * 100)}%`;
+      document.getElementById('room2').textContent =
+        `${data.roomState[1]} - forecast ${Math.round(data.forecastProbability[1] * 100)}%`;
       document.getElementById('phase').textContent = data.phase;
-      document.getElementById('threshold').textContent = `${Math.round(data.threshold * 100)}%`;
-      document.getElementById('ac').textContent = data.acOn
-        ? `${data.acReason} · ${data.acMinutesRemaining} min left`
-        : 'Off';
-      document.getElementById('connection').textContent = 'Live · updates every 0.75 s';
+      document.getElementById('connection').textContent =
+        `Live - threshold ${Math.round(data.threshold * 100)}%`;
+
+      // Update the physical vent representation. The controller reports the
+      // true servo command, so the graphic always matches GPIO 25.
+      const room1Active = data.roomState[0] !== 'Off';
+      const room2Active = data.roomState[1] !== 'Off';
+      const displayRotation = 90 - data.servoAngle;
+      document.getElementById('servo-vane').style.transform =
+        `rotate(${displayRotation}deg)`;
+      document.getElementById('servo-vane').style.transformOrigin = '450px 181px';
+      document.getElementById('angle-readout').textContent =
+        `${data.servoAngle} degrees`;
+      document.getElementById('room1-flow').classList.toggle('flowing', room1Active && data.acOn);
+      document.getElementById('room2-flow').classList.toggle('flowing', room2Active && data.acOn);
+      document.getElementById('room1-box').classList.toggle('active-room1', room1Active);
+      document.getElementById('room2-box').classList.toggle('active-room2', room2Active);
+      document.getElementById('room1-diagram-status').textContent = data.roomState[0];
+      document.getElementById('room2-diagram-status').textContent = data.roomState[1];
+      document.getElementById('fan-rotor').classList.toggle('running', data.acOn);
+      document.getElementById('ac-diagram-label').textContent =
+        data.acOn ? 'AC ON' : 'AC OFF';
+      document.getElementById('vent-detail').textContent =
+        `${data.servoAngle} degrees - airflow ${data.airflow}`;
+      document.getElementById('vent-diagram').setAttribute(
+        'aria-label',
+        `AC ${data.acOn ? 'on' : 'off'}, servo ${data.servoAngle} degrees, airflow ${data.airflow}`
+      );
       drawChart(data);
     } catch (error) {
       document.getElementById('connection').textContent = 'ESP32 connection lost';
@@ -410,8 +497,6 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
 // ---------------------------------------------------------------------------
 
 uint64_t simulatedMinutesNow() {
-  // Unsigned subtraction handles the normal millis() wraparound correctly for
-  // this short demonstration.
   uint32_t elapsedMs = millis() - simulationStartedAtMs;
   return static_cast<uint64_t>(elapsedMs) * MINUTES_PER_SLOT /
          REAL_MILLISECONDS_PER_SLOT;
@@ -431,71 +516,62 @@ uint8_t slotWithinDay(uint64_t absoluteSlot) {
 
 String formatTime(uint16_t minuteOfDay) {
   char result[6];
-  uint8_t hour = minuteOfDay / 60;
-  uint8_t minute = minuteOfDay % 60;
-  snprintf(result, sizeof(result), "%02u:%02u", hour, minute);
+  snprintf(result, sizeof(result), "%02u:%02u",
+           static_cast<unsigned>(minuteOfDay / 60),
+           static_cast<unsigned>(minuteOfDay % 60));
   return String(result);
 }
 
 // ---------------------------------------------------------------------------
-// Bayesian calculations
+// Independent Bayesian model for each room
 // ---------------------------------------------------------------------------
 
-float rawProbability(uint8_t day, uint8_t slot) {
-  float total = model.alpha[day][slot] + model.beta[day][slot];
-  return total > 0.0F ? model.alpha[day][slot] / total : PRIOR_PROBABILITY;
+float rawProbability(uint8_t room, uint8_t day, uint8_t slot) {
+  float total = model.alpha[room][day][slot] +
+                model.beta[room][day][slot];
+  return total > 0.0F
+    ? model.alpha[room][day][slot] / total
+    : PRIOR_PROBABILITY;
 }
 
-float smoothedProbability(uint8_t day, uint8_t slot) {
-  // The center slot receives 60% of the weight and each neighbor receives 20%.
-  // At midnight, the missing neighbor's weight is returned to the center slot.
-  float centerWeight = 0.60F;
-  float result = centerWeight * rawProbability(day, slot);
+float smoothedProbability(uint8_t room, uint8_t day, uint8_t slot) {
+  float result = 0.60F * rawProbability(room, day, slot);
 
-  if (slot > 0) {
-    result += 0.20F * rawProbability(day, slot - 1);
-  } else {
-    result += 0.20F * rawProbability(day, slot);
-  }
-
-  if (slot + 1 < SLOTS_PER_DAY) {
-    result += 0.20F * rawProbability(day, slot + 1);
-  } else {
-    result += 0.20F * rawProbability(day, slot);
-  }
+  result += 0.20F * rawProbability(
+    room, day, slot > 0 ? slot - 1 : slot);
+  result += 0.20F * rawProbability(
+    room, day, slot + 1 < SLOTS_PER_DAY ? slot + 1 : slot);
 
   return result;
 }
 
-void recordObservation(uint8_t day, uint8_t slot, bool arrivalOccurred) {
+void recordObservation(uint8_t room, uint8_t day, uint8_t slot,
+                       bool arrivalOccurred) {
   if (model.completedDays < INITIAL_TRAINING_DAYS) {
-    // Initial learning: keep every observation at full strength.
     if (arrivalOccurred) {
-      model.alpha[day][slot] += 1.0F;
+      model.alpha[room][day][slot] += 1.0F;
     } else {
-      model.beta[day][slot] += 1.0F;
+      model.beta[room][day][slot] += 1.0F;
     }
-  } else {
-    // Online learning: shrink old evidence toward the prior, then add the new
-    // observation. Repeated no-shows lower the probability, while repeated
-    // arrivals raise it.
-    model.alpha[day][slot] =
-      PRIOR_ALPHA + model.forgettingFactor *
-      (model.alpha[day][slot] - PRIOR_ALPHA);
-    model.beta[day][slot] =
-      PRIOR_BETA + model.forgettingFactor *
-      (model.beta[day][slot] - PRIOR_BETA);
+    return;
+  }
 
-    if (arrivalOccurred) {
-      model.alpha[day][slot] += 1.0F;
-    } else {
-      model.beta[day][slot] += 1.0F;
-    }
+  model.alpha[room][day][slot] =
+    PRIOR_ALPHA + model.forgettingFactor *
+    (model.alpha[room][day][slot] - PRIOR_ALPHA);
+  model.beta[room][day][slot] =
+    PRIOR_BETA + model.forgettingFactor *
+    (model.beta[room][day][slot] - PRIOR_BETA);
+
+  if (arrivalOccurred) {
+    model.alpha[room][day][slot] += 1.0F;
+  } else {
+    model.beta[room][day][slot] += 1.0F;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Saving and loading
+// Model persistence
 // ---------------------------------------------------------------------------
 
 void initializeNewModel() {
@@ -507,10 +583,12 @@ void initializeNewModel() {
   model.startThreshold = DEFAULT_START_THRESHOLD;
   model.prestartLeadMinutes = DEFAULT_PRESTART_LEAD_MINUTES;
 
-  for (uint8_t day = 0; day < WEEKDAY_COUNT; ++day) {
-    for (uint8_t slot = 0; slot < SLOTS_PER_DAY; ++slot) {
-      model.alpha[day][slot] = PRIOR_ALPHA;
-      model.beta[day][slot] = PRIOR_BETA;
+  for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+    for (uint8_t day = 0; day < WEEKDAY_COUNT; ++day) {
+      for (uint8_t slot = 0; slot < SLOTS_PER_DAY; ++slot) {
+        model.alpha[room][day][slot] = PRIOR_ALPHA;
+        model.beta[room][day][slot] = PRIOR_BETA;
+      }
     }
   }
 }
@@ -519,7 +597,8 @@ void saveModel() {
   model.magic = MODEL_MAGIC;
   model.version = MODEL_VERSION;
   size_t written = preferences.putBytes("state", &model, sizeof(model));
-  Serial.printf("Model saved (%u bytes).\n", static_cast<unsigned>(written));
+  Serial.printf("Two-room model saved (%u bytes).\n",
+                static_cast<unsigned>(written));
 }
 
 void loadModel() {
@@ -532,150 +611,287 @@ void loadModel() {
       model.version != MODEL_VERSION) {
     initializeNewModel();
     saveModel();
-    Serial.println("Started a new Bayesian model.");
+    Serial.println("Started a new two-room Bayesian model.");
+    Serial.println("The previous one-room model cannot be reused.");
   } else {
-    Serial.printf("Loaded model with %u completed simulated weekdays.\n",
+    Serial.printf("Loaded two-room model with %u completed weekdays.\n",
                   model.completedDays);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Simulated AC control
+// Room demand, simulated AC, and physical airflow servo
 // ---------------------------------------------------------------------------
 
-const char *acReasonText() {
-  switch (acReason) {
-    case AcReason::PRESTART: return "Pre-start";
-    case AcReason::RFID: return "RFID check-in";
-    default: return "Off";
+bool roomRfidActive(uint8_t room, uint64_t nowMinute) {
+  return roomRuntime[room].rfidUntilMinute > nowMinute;
+}
+
+bool roomPrestartActive(uint8_t room, uint64_t nowMinute) {
+  return roomRuntime[room].prestartUntilMinute > nowMinute;
+}
+
+bool roomIsActive(uint8_t room, uint64_t nowMinute) {
+  return roomRfidActive(room, nowMinute) ||
+         roomPrestartActive(room, nowMinute);
+}
+
+const char *roomStateText(uint8_t room, uint64_t nowMinute) {
+  if (roomRfidActive(room, nowMinute)) return "RFID active";
+  if (roomPrestartActive(room, nowMinute)) return "Pre-start";
+  return "Off";
+}
+
+uint64_t roomMinutesRemaining(uint8_t room, uint64_t nowMinute) {
+  uint64_t deadline = roomRfidActive(room, nowMinute)
+    ? roomRuntime[room].rfidUntilMinute
+    : roomRuntime[room].prestartUntilMinute;
+  return deadline > nowMinute ? deadline - nowMinute : 0;
+}
+
+const char *airflowText(bool room1Active, bool room2Active) {
+  if (room1Active && room2Active) return "both rooms";
+  if (room1Active) return "Room 1";
+  if (room2Active) return "Room 2";
+  return "parked";
+}
+
+void setServoAngle(int angle) {
+  if (currentServoAngle == angle) return;
+  currentServoAngle = angle;
+  airflowServo.write(angle);
+  Serial.printf("SERVO: %d degrees.\n", angle);
+}
+
+void updateAcAndAirflow() {
+  uint64_t nowMinute = simulatedMinutesNow();
+  bool room1Active = roomIsActive(ROOM_1, nowMinute);
+  bool room2Active = roomIsActive(ROOM_2, nowMinute);
+  bool shouldAcBeOn = room1Active || room2Active;
+
+  if (shouldAcBeOn != acIsOn) {
+    acIsOn = shouldAcBeOn;
+    Serial.printf("AC %s\n", acIsOn ? "ON" : "OFF");
   }
+
+  int targetAngle = SERVO_BOTH_ROOMS_ANGLE;
+  if (room1Active && !room2Active) {
+    targetAngle = SERVO_ROOM_1_ANGLE;
+  } else if (room2Active && !room1Active) {
+    targetAngle = SERVO_ROOM_2_ANGLE;
+  }
+
+  setServoAngle(targetAngle);
 }
 
-void turnAcOff(const char *explanation) {
-  if (!acIsOn) return;
-  acIsOn = false;
-  acReason = AcReason::NONE;
-  acOffAtSimulatedMinute = 0;
-  Serial.print("AC OFF: ");
-  Serial.println(explanation);
+void confirmRoomByRfid(uint8_t room) {
+  uint64_t nowMinute = simulatedMinutesNow();
+  roomRuntime[room].rfidUntilMinute =
+    nowMinute + RFID_ROOM_HOLD_MINUTES;
+  roomRuntime[room].prestartUntilMinute = 0;
+
+  Serial.printf("%s confirmed by RFID for three simulated hours.\n",
+                ROOM_NAMES[room]);
+  updateAcAndAirflow();
 }
 
-void turnAcOnForPrestart(uint64_t forecastAbsoluteSlot) {
-  acIsOn = true;
-  acReason = AcReason::PRESTART;
-  acOffAtSimulatedMinute = simulatedMinutesNow() + PRESTART_HOLD_MINUTES;
-  lastPrestartForecastSlot = static_cast<int64_t>(forecastAbsoluteSlot);
-  Serial.println("AC ON: Bayesian pre-start. Waiting up to 30 simulated minutes for a check-in.");
-}
+void serviceRoomController() {
+  uint64_t nowMinute = simulatedMinutesNow();
 
-void turnAcOnForCheckin() {
-  // A new check-in always changes the reason to confirmed occupancy and extends
-  // the shutdown deadline to three hours after the most recent check-in.
-  acIsOn = true;
-  acReason = AcReason::RFID;
-  acOffAtSimulatedMinute = simulatedMinutesNow() + RFID_AC_HOLD_MINUTES;
-  Serial.println("AC ON: check-in confirmed. Three-hour shutdown timer restarted.");
-}
+  if (model.completedDays >= INITIAL_TRAINING_DAYS) {
+    uint64_t forecastSlot =
+      (nowMinute + model.prestartLeadMinutes) / MINUTES_PER_SLOT;
+    uint8_t day = weekdayForAbsoluteSlot(forecastSlot);
+    uint8_t slot = slotWithinDay(forecastSlot);
 
-void serviceAcController() {
-  uint64_t nowMinutes = simulatedMinutesNow();
+    for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+      bool alreadyActive = roomIsActive(room, nowMinute);
+      bool alreadyTried =
+        roomRuntime[room].lastPrestartForecastSlot ==
+        static_cast<int64_t>(forecastSlot);
 
-  if (acIsOn && nowMinutes >= acOffAtSimulatedMinute) {
-    if (acReason == AcReason::PRESTART) {
-      turnAcOff("no check-in arrived during the 30-minute pre-start window.");
-    } else {
-      turnAcOff("three hours passed since the latest check-in.");
+      if (!alreadyActive && !alreadyTried) {
+        float probability = smoothedProbability(room, day, slot);
+        if (probability >= model.startThreshold) {
+          roomRuntime[room].prestartUntilMinute =
+            nowMinute + PRESTART_HOLD_MINUTES;
+          roomRuntime[room].lastPrestartForecastSlot =
+            static_cast<int64_t>(forecastSlot);
+          Serial.printf(
+            "%s PRE-START: %s %s probability %.1f%%.\n",
+            ROOM_NAMES[room], WEEKDAY_NAMES[day],
+            formatTime(slot * MINUTES_PER_SLOT).c_str(),
+            probability * 100.0F);
+        }
+      }
     }
   }
 
-  // Predictions are not allowed to control the AC until the two-week learning
-  // phase is complete. An actual authorized RFID scan still turns it on during
-  // learning.
-  if (acIsOn || model.completedDays < INITIAL_TRAINING_DAYS) return;
-
-  uint64_t targetMinute = nowMinutes + model.prestartLeadMinutes;
-  uint64_t forecastSlot = targetMinute / MINUTES_PER_SLOT;
-
-  // Do not repeatedly attempt the same forecast after its no-show timeout.
-  if (static_cast<int64_t>(forecastSlot) == lastPrestartForecastSlot) return;
-
-  uint8_t day = weekdayForAbsoluteSlot(forecastSlot);
-  uint8_t slot = slotWithinDay(forecastSlot);
-  float probability = smoothedProbability(day, slot);
-
-  if (probability >= model.startThreshold) {
-    turnAcOnForPrestart(forecastSlot);
-    Serial.printf("Forecast: %s slot %u has %.1f%% probability.\n",
-                  WEEKDAY_NAMES[day], slot, probability * 100.0F);
-  }
+  updateAcAndAirflow();
 }
 
 // ---------------------------------------------------------------------------
-// Simulation clock and slot completion
+// Simulation clock
 // ---------------------------------------------------------------------------
 
 void printCurrentTimeLine() {
-  uint64_t minutes = simulatedMinutesNow();
+  uint64_t nowMinute = simulatedMinutesNow();
   uint8_t day = weekdayForAbsoluteSlot(absoluteSlotNow());
-  uint16_t minuteOfDay = static_cast<uint16_t>(minutes % 1440);
-  Serial.printf("TIME %s %s | %s | AC %s\n",
-                WEEKDAY_NAMES[day], formatTime(minuteOfDay).c_str(),
-                model.completedDays < INITIAL_TRAINING_DAYS ? "learning" : "adaptive",
-                acIsOn ? acReasonText() : "off");
+  bool room1Active = roomIsActive(ROOM_1, nowMinute);
+  bool room2Active = roomIsActive(ROOM_2, nowMinute);
+
+  Serial.printf(
+    "TIME %s %s | %s | AC %s | Servo %d | Airflow %s\n",
+    WEEKDAY_NAMES[day],
+    formatTime(static_cast<uint16_t>(nowMinute % 1440)).c_str(),
+    model.completedDays < INITIAL_TRAINING_DAYS ? "learning" : "adaptive",
+    acIsOn ? "ON" : "OFF", currentServoAngle,
+    airflowText(room1Active, room2Active));
 }
 
 void serviceSimulationClock() {
   uint64_t nowSlot = absoluteSlotNow();
 
-  // Normally this loop runs once at every one-second boundary. A loop is used
-  // so missed slots are still recorded correctly if the processor was briefly
-  // busy serving a browser request.
   while (activeAbsoluteSlot < nowSlot) {
     uint8_t day = weekdayForAbsoluteSlot(activeAbsoluteSlot);
     uint8_t slot = slotWithinDay(activeAbsoluteSlot);
 
-    if (!activeSlotAlreadyObserved) {
-      recordObservation(day, slot, false);
+    for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+      if (!activeSlotObserved[room]) {
+        recordObservation(room, day, slot, false);
+      }
     }
 
     if (slot == SLOTS_PER_DAY - 1) {
       model.completedDays++;
-      // During the short initial learning phase, save once per completed day.
-      // Afterward, do not write flash every 48 seconds: that would cause
-      // unnecessary flash wear in this accelerated simulation. Use SAVE when
-      // you want to preserve later adaptive updates.
       if (model.completedDays <= INITIAL_TRAINING_DAYS) {
         saveModel();
       }
-      Serial.printf("Completed simulated weekday %u.\n", model.completedDays);
+      Serial.printf("Completed simulated weekday %u.\n",
+                    model.completedDays);
       if (model.completedDays == INITIAL_TRAINING_DAYS) {
-        Serial.println("Initial two-week learning phase complete. Predictive pre-start is now enabled.");
+        Serial.println(
+          "Two-week learning complete. Two-room pre-start is enabled.");
       }
     }
 
     activeAbsoluteSlot++;
-    activeSlotAlreadyObserved = false;
+    for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+      activeSlotObserved[room] = false;
+    }
     printCurrentTimeLine();
   }
+}
+
+// ---------------------------------------------------------------------------
+// RFID input
+// ---------------------------------------------------------------------------
+
+String readRfidUid() {
+  String uid;
+  uid.reserve(rfid.uid.size * 3);
+
+  for (byte index = 0; index < rfid.uid.size; ++index) {
+    if (rfid.uid.uidByte[index] < 0x10) uid += '0';
+    uid += String(rfid.uid.uidByte[index], HEX);
+    if (index + 1 < rfid.uid.size) uid += ' ';
+  }
+
+  uid.toUpperCase();
+  return uid;
+}
+
+const AuthorizedCard *findAuthorizedCard(const String &uid) {
+  for (size_t index = 0; index < AUTHORIZED_CARD_COUNT; ++index) {
+    if (uid.equalsIgnoreCase(AUTHORIZED_CARDS[index].uid)) {
+      return &AUTHORIZED_CARDS[index];
+    }
+  }
+  return nullptr;
+}
+
+void finishRfidRead() {
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
+
+void handleAuthorizedRfidCheckin(const AuthorizedCard &card,
+                                 const String &uid) {
+  serviceSimulationClock();
+
+  uint8_t day = weekdayForAbsoluteSlot(activeAbsoluteSlot);
+  uint8_t slot = slotWithinDay(activeAbsoluteSlot);
+  uint8_t room = card.room;
+
+  // A scan is a success only for the card's assigned room. The other room
+  // receives its own result independently at the end of the time slot.
+  if (!activeSlotObserved[room]) {
+    recordObservation(room, day, slot, true);
+    activeSlotObserved[room] = true;
+  }
+
+  lastCheckinDay[room] = day;
+  lastCheckinSlot[room] = slot;
+  confirmRoomByRfid(room);
+
+  Serial.printf("[RFID] %s -> %s | UID %s\n",
+                card.name, ROOM_NAMES[room], uid.c_str());
+  Serial.printf(
+    "[MODEL] %s %s %s | raw %.1f%% | smoothed %.1f%%\n",
+    ROOM_NAMES[room], WEEKDAY_NAMES[day],
+    formatTime(slot * MINUTES_PER_SLOT).c_str(),
+    rawProbability(room, day, slot) * 100.0F,
+    smoothedProbability(room, day, slot) * 100.0F);
+}
+
+void serviceRfidReader() {
+  if (!rfid.PICC_IsNewCardPresent()) {
+    rfidCardRemoved = true;
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  String scannedUid = readRfidUid();
+  uint32_t nowMs = millis();
+
+  bool sameCardTooSoon =
+    scannedUid == lastRfidUid &&
+    ((!rfidCardRemoved) ||
+     (lastRfidScanMs != 0 &&
+      nowMs - lastRfidScanMs < SAME_CARD_COOLDOWN_MS));
+
+  if (sameCardTooSoon) {
+    Serial.println("[RFID] Duplicate card scan ignored.");
+    finishRfidRead();
+    return;
+  }
+
+  rfidCardRemoved = false;
+  lastRfidUid = scannedUid;
+  lastRfidScanMs = nowMs;
+
+  const AuthorizedCard *card = findAuthorizedCard(scannedUid);
+  if (card == nullptr) {
+    Serial.printf("[RFID] Unknown card rejected: %s\n",
+                  scannedUid.c_str());
+  } else {
+    handleAuthorizedRfidCheckin(*card, scannedUid);
+  }
+
+  finishRfidRead();
 }
 
 // ---------------------------------------------------------------------------
 // Serial commands
 // ---------------------------------------------------------------------------
 
-void printHelp() {
-  Serial.println();
-  Serial.println("Commands (set Serial Monitor line ending to Newline):");
-  Serial.println("  STATUS              Print time, model phase, probability, and AC state");
-  Serial.println("  MODEL MON 08:30     Inspect one weekday/time probability");
-  Serial.println("  THRESHOLD 0.20      Change the AC start threshold (0.01 to 0.99)");
-  Serial.println("  FORGET 0.90         Change the adaptive forgetting factor (0.50 to 0.999)");
-  Serial.println("  LEAD 30             Change pre-start lead time in simulated minutes");
-  Serial.println("  FINISHLEARNING      Enable adaptive/pre-start mode immediately for testing");
-  Serial.println("  SAVE                Save the current model to ESP32 flash");
-  Serial.println("  RESETMODEL          Erase learned evidence and start a new learning phase");
-  Serial.println("  HELP                Show this command list");
-  Serial.println();
+int8_t parseRoom(String text) {
+  text.trim();
+  text.toUpperCase();
+  if (text == "ROOM1" || text == "R1" || text == "1") return ROOM_1;
+  if (text == "ROOM2" || text == "R2" || text == "2") return ROOM_2;
+  return -1;
 }
 
 int8_t parseWeekday(String text) {
@@ -698,149 +914,86 @@ int8_t parseTimeSlot(const String &text) {
   return static_cast<int8_t>((hour * 60 + minute) / MINUTES_PER_SLOT);
 }
 
-void handleAuthorizedRfidCheckin(const char *cardName, const String &uid) {
-  // Make sure any just-completed slot is closed before assigning the event.
-  serviceSimulationClock();
-
-  uint8_t day = weekdayForAbsoluteSlot(activeAbsoluteSlot);
-  uint8_t slot = slotWithinDay(activeAbsoluteSlot);
-
-  // Only the first arrival in a half-hour slot changes its yes/no model result.
-  if (!activeSlotAlreadyObserved) {
-    recordObservation(day, slot, true);
-    activeSlotAlreadyObserved = true;
-  }
-
-  lastCheckinDay = day;
-  lastCheckinSlot = slot;
-  turnAcOnForCheckin();
-
-  Serial.printf("[RFID] Authorized employee: %s\n", cardName);
-  Serial.printf("[RFID] UID: %s\n", uid.c_str());
-  Serial.printf("CHECK-IN recorded at %s %s. Raw %.1f%%, smoothed %.1f%%.\n",
-                WEEKDAY_NAMES[day],
-                formatTime(slot * MINUTES_PER_SLOT).c_str(),
-                rawProbability(day, slot) * 100.0F,
-                smoothedProbability(day, slot) * 100.0F);
-}
-
-String readRfidUid() {
-  String uid;
-  uid.reserve(rfid.uid.size * 3);
-
-  for (byte index = 0; index < rfid.uid.size; ++index) {
-    if (rfid.uid.uidByte[index] < 0x10) uid += '0';
-    uid += String(rfid.uid.uidByte[index], HEX);
-    if (index + 1 < rfid.uid.size) uid += ' ';
-  }
-
-  uid.toUpperCase();
-  return uid;
-}
-
-const char *authorizedCardName(const String &uid) {
-  for (size_t index = 0; index < AUTHORIZED_CARD_COUNT; ++index) {
-    if (uid.equalsIgnoreCase(AUTHORIZED_CARDS[index].uid)) {
-      return AUTHORIZED_CARDS[index].name;
-    }
-  }
-  return nullptr;
-}
-
-void finishRfidRead() {
-  // Release the card cleanly after every successful serial read.
-  rfid.PICC_HaltA();
-  rfid.PCD_StopCrypto1();
-}
-
-void serviceRfidReader() {
-  // This function never blocks. Returning from it only returns control to the
-  // main loop, allowing the clock, dashboard, and AC timers to keep running.
-  if (!rfid.PICC_IsNewCardPresent()) {
-    rfidCardRemoved = true;
-    lastRfidUid = "";
-    return;
-  }
-
-  if (!rfid.PICC_ReadCardSerial()) return;
-
-  String scannedUid = readRfidUid();
-  uint32_t nowMs = millis();
-
-  // Ignore a card that is being held against the reader and also reject scans
-  // that occur inside the two-second electrical/debounce cooldown.
-  if ((!rfidCardRemoved && scannedUid == lastRfidUid) ||
-      (lastRfidScanMs != 0 &&
-       nowMs - lastRfidScanMs < RFID_SCAN_COOLDOWN_MS)) {
-    Serial.println("[RFID] Duplicate or cooldown scan ignored.");
-    finishRfidRead();
-    return;
-  }
-
-  rfidCardRemoved = false;
-  lastRfidUid = scannedUid;
-  lastRfidScanMs = nowMs;
-
-  const char *cardName = authorizedCardName(scannedUid);
-  if (cardName == nullptr) {
-    Serial.printf("[RFID] Unknown card rejected. UID: %s\n", scannedUid.c_str());
-  } else {
-    // Every authorized scan represents an entry. There is no exit toggle,
-    // because this project has an entry reader but no exit reader.
-    handleAuthorizedRfidCheckin(cardName, scannedUid);
-  }
-
-  finishRfidRead();
+void printHelp() {
+  Serial.println();
+  Serial.println("Commands:");
+  Serial.println("  STATUS");
+  Serial.println("  MODEL ROOM1 MON 08:30");
+  Serial.println("  THRESHOLD 0.20");
+  Serial.println("  FORGET 0.90");
+  Serial.println("  LEAD 30");
+  Serial.println("  FINISHLEARNING");
+  Serial.println("  SAVE");
+  Serial.println("  RESETMODEL");
+  Serial.println("  HELP");
+  Serial.println();
 }
 
 void printStatus() {
-  uint64_t nowMinutes = simulatedMinutesNow();
+  uint64_t nowMinute = simulatedMinutesNow();
   uint64_t forecastSlot =
-    (nowMinutes + model.prestartLeadMinutes) / MINUTES_PER_SLOT;
-  uint8_t forecastDay = weekdayForAbsoluteSlot(forecastSlot);
-  uint8_t forecastSlotInDay = slotWithinDay(forecastSlot);
-  float probability = smoothedProbability(forecastDay, forecastSlotInDay);
+    (nowMinute + model.prestartLeadMinutes) / MINUTES_PER_SLOT;
+  uint8_t day = weekdayForAbsoluteSlot(forecastSlot);
+  uint8_t slot = slotWithinDay(forecastSlot);
 
   Serial.println();
   printCurrentTimeLine();
-  Serial.printf("Completed days: %u/%u initial learning days\n",
+  Serial.printf("Training days: %u/%u\n",
                 model.completedDays, INITIAL_TRAINING_DAYS);
-  Serial.printf("Forecast %u minutes ahead: %s %s = %.1f%% (threshold %.1f%%)\n",
-                model.prestartLeadMinutes, WEEKDAY_NAMES[forecastDay],
-                formatTime(forecastSlotInDay * MINUTES_PER_SLOT).c_str(),
-                probability * 100.0F, model.startThreshold * 100.0F);
-  Serial.printf("Forgetting factor: %.3f\n", model.forgettingFactor);
-  if (acIsOn) {
-    uint64_t remaining = acOffAtSimulatedMinute > nowMinutes
-      ? acOffAtSimulatedMinute - nowMinutes : 0;
-    Serial.printf("AC: ON (%s), %llu simulated minutes remaining\n",
-                  acReasonText(), static_cast<unsigned long long>(remaining));
-  } else {
-    Serial.println("AC: OFF");
+
+  for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+    Serial.printf(
+      "%s: %s, %llu minutes left, forecast %.1f%%\n",
+      ROOM_NAMES[room], roomStateText(room, nowMinute),
+      static_cast<unsigned long long>(
+        roomMinutesRemaining(room, nowMinute)),
+      smoothedProbability(room, day, slot) * 100.0F);
   }
+
+  Serial.printf("Threshold %.1f%% | Servo %d degrees\n",
+                model.startThreshold * 100.0F, currentServoAngle);
   Serial.println();
 }
 
 void inspectModelCommand(const String &arguments) {
-  int separator = arguments.indexOf(' ');
-  if (separator < 0) {
-    Serial.println("Use: MODEL MON 08:30");
+  int firstSpace = arguments.indexOf(' ');
+  int secondSpace = firstSpace >= 0
+    ? arguments.indexOf(' ', firstSpace + 1) : -1;
+
+  if (firstSpace < 0 || secondSpace < 0) {
+    Serial.println("Use: MODEL ROOM1 MON 08:30");
     return;
   }
 
-  int8_t day = parseWeekday(arguments.substring(0, separator));
-  int8_t slot = parseTimeSlot(arguments.substring(separator + 1));
-  if (day < 0 || slot < 0) {
-    Serial.println("Invalid weekday or time. Example: MODEL MON 08:30");
+  int8_t room = parseRoom(arguments.substring(0, firstSpace));
+  int8_t day = parseWeekday(
+    arguments.substring(firstSpace + 1, secondSpace));
+  int8_t slot = parseTimeSlot(arguments.substring(secondSpace + 1));
+
+  if (room < 0 || day < 0 || slot < 0) {
+    Serial.println("Invalid model request. Example: MODEL ROOM1 MON 08:30");
     return;
   }
 
-  Serial.printf("%s %s | alpha %.3f | beta %.3f | raw %.1f%% | smoothed %.1f%%\n",
-                WEEKDAY_NAMES[day],
-                formatTime(slot * MINUTES_PER_SLOT).c_str(),
-                model.alpha[day][slot], model.beta[day][slot],
-                rawProbability(day, slot) * 100.0F,
-                smoothedProbability(day, slot) * 100.0F);
+  Serial.printf(
+    "%s %s %s | alpha %.3f | beta %.3f | raw %.1f%% | smoothed %.1f%%\n",
+    ROOM_NAMES[room], WEEKDAY_NAMES[day],
+    formatTime(slot * MINUTES_PER_SLOT).c_str(),
+    model.alpha[room][day][slot], model.beta[room][day][slot],
+    rawProbability(room, day, slot) * 100.0F,
+    smoothedProbability(room, day, slot) * 100.0F);
+}
+
+void resetRuntimeState() {
+  for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+    activeSlotObserved[room] = false;
+    lastCheckinDay[room] = -1;
+    lastCheckinSlot[room] = -1;
+    roomRuntime[room].rfidUntilMinute = 0;
+    roomRuntime[room].prestartUntilMinute = 0;
+    roomRuntime[room].lastPrestartForecastSlot = -1;
+  }
+  updateAcAndAirflow();
 }
 
 void processSerialCommand(String command) {
@@ -861,24 +1014,20 @@ void processSerialCommand(String command) {
       model.completedDays = INITIAL_TRAINING_DAYS;
       saveModel();
     }
-    Serial.println("Adaptive learning and predictive pre-start are enabled.");
+    Serial.println("Two-room adaptive pre-start enabled.");
   } else if (upper == "RESETMODEL") {
     initializeNewModel();
-    activeSlotAlreadyObserved = false;
-    lastPrestartForecastSlot = -1;
-    lastCheckinDay = -1;
-    lastCheckinSlot = -1;
-    turnAcOff("model reset.");
+    resetRuntimeState();
     saveModel();
-    Serial.println("Model reset. A new two-week learning phase has started.");
+    Serial.println("Two-room model reset.");
   } else if (upper.startsWith("THRESHOLD ")) {
     float value = command.substring(10).toFloat();
     if (value >= 0.01F && value <= 0.99F) {
       model.startThreshold = value;
       saveModel();
-      Serial.printf("Start threshold set to %.1f%%.\n", value * 100.0F);
+      Serial.printf("Threshold set to %.1f%%.\n", value * 100.0F);
     } else {
-      Serial.println("Threshold must be between 0.01 and 0.99.");
+      Serial.println("Threshold must be from 0.01 to 0.99.");
     }
   } else if (upper.startsWith("FORGET ")) {
     float value = command.substring(7).toFloat();
@@ -887,23 +1036,22 @@ void processSerialCommand(String command) {
       saveModel();
       Serial.printf("Forgetting factor set to %.3f.\n", value);
     } else {
-      Serial.println("Forgetting factor must be between 0.50 and 0.999.");
+      Serial.println("Forgetting factor must be from 0.50 to 0.999.");
     }
   } else if (upper.startsWith("LEAD ")) {
     int value = command.substring(5).toInt();
     if (value >= 0 && value <= 360) {
       model.prestartLeadMinutes = static_cast<uint16_t>(value);
       saveModel();
-      Serial.printf("Pre-start lead time set to %d simulated minutes.\n", value);
+      Serial.printf("Lead time set to %d simulated minutes.\n", value);
     } else {
-      Serial.println("Lead time must be between 0 and 360 simulated minutes.");
+      Serial.println("Lead time must be from 0 to 360 minutes.");
     }
   } else if (upper.startsWith("MODEL ")) {
     inspectModelCommand(command.substring(6));
   } else {
-    Serial.print("Unknown command: ");
-    Serial.println(command);
-    Serial.println("Type HELP for the command list.");
+    Serial.printf("Unknown command: %s\n", command.c_str());
+    Serial.println("Type HELP.");
   }
 }
 
@@ -922,22 +1070,35 @@ void serviceSerial() {
 }
 
 // ---------------------------------------------------------------------------
-// Web API used by the live chart
+// Dashboard data API
 // ---------------------------------------------------------------------------
+
+void appendRoomProbabilityArray(String &json, uint8_t room,
+                                uint8_t day) {
+  json += '[';
+  for (uint8_t slot = 0; slot < SLOTS_PER_DAY; ++slot) {
+    if (slot > 0) json += ',';
+    json += String(smoothedProbability(room, day, slot), 4);
+  }
+  json += ']';
+}
 
 void handleDataApi() {
   int requestedDay = server.hasArg("day") ? server.arg("day").toInt() : 0;
   if (requestedDay < 0 || requestedDay >= WEEKDAY_COUNT) requestedDay = 0;
 
-  uint64_t nowMinutes = simulatedMinutesNow();
+  uint64_t nowMinute = simulatedMinutesNow();
+  uint64_t forecastSlot =
+    (nowMinute + model.prestartLeadMinutes) / MINUTES_PER_SLOT;
+  uint8_t forecastDay = weekdayForAbsoluteSlot(forecastSlot);
+  uint8_t forecastSlotInDay = slotWithinDay(forecastSlot);
   uint8_t currentDay = weekdayForAbsoluteSlot(absoluteSlotNow());
   uint8_t currentSlot = slotWithinDay(absoluteSlotNow());
-  uint16_t minuteOfDay = static_cast<uint16_t>(nowMinutes % 1440);
-  uint64_t remaining = acIsOn && acOffAtSimulatedMinute > nowMinutes
-    ? acOffAtSimulatedMinute - nowMinutes : 0;
+  bool room1Active = roomIsActive(ROOM_1, nowMinute);
+  bool room2Active = roomIsActive(ROOM_2, nowMinute);
 
   String json;
-  json.reserve(1400);
+  json.reserve(2600);
   json += "{\"day\":";
   json += String(requestedDay);
   json += ",\"currentDay\":";
@@ -947,7 +1108,7 @@ void handleDataApi() {
   json += "\",\"currentSlot\":";
   json += String(static_cast<unsigned>(currentSlot));
   json += ",\"simTime\":\"";
-  json += formatTime(minuteOfDay);
+  json += formatTime(static_cast<uint16_t>(nowMinute % 1440));
   json += "\",\"phase\":\"";
   if (model.completedDays < INITIAL_TRAINING_DAYS) {
     json += "Learning day ";
@@ -961,32 +1122,42 @@ void handleDataApi() {
   json += String(model.startThreshold, 4);
   json += ",\"acOn\":";
   json += acIsOn ? "true" : "false";
-  json += ",\"acReason\":\"";
-  json += acReasonText();
-  json += "\",\"acMinutesRemaining\":";
-  json += String(static_cast<uint32_t>(remaining));
-  json += ",\"lastCheckinDay\":";
-  json += String(static_cast<int>(lastCheckinDay));
-  json += ",\"lastCheckinSlot\":";
-  json += String(static_cast<int>(lastCheckinSlot));
-  json += ",\"probabilities\":[";
-
-  for (uint8_t slot = 0; slot < SLOTS_PER_DAY; ++slot) {
-    if (slot > 0) json += ',';
-    json += String(smoothedProbability(requestedDay, slot), 4);
-  }
-
+  json += ",\"servoAngle\":";
+  json += String(currentServoAngle);
+  json += ",\"airflow\":\"";
+  json += airflowText(room1Active, room2Active);
+  json += "\",\"roomState\":[\"";
+  json += roomStateText(ROOM_1, nowMinute);
+  json += "\",\"";
+  json += roomStateText(ROOM_2, nowMinute);
+  json += "\"],\"forecastProbability\":[";
+  json += String(
+    smoothedProbability(ROOM_1, forecastDay, forecastSlotInDay), 4);
+  json += ',';
+  json += String(
+    smoothedProbability(ROOM_2, forecastDay, forecastSlotInDay), 4);
+  json += "],\"lastCheckinDay\":[";
+  json += String(static_cast<int>(lastCheckinDay[ROOM_1]));
+  json += ',';
+  json += String(static_cast<int>(lastCheckinDay[ROOM_2]));
+  json += "],\"lastCheckinSlot\":[";
+  json += String(static_cast<int>(lastCheckinSlot[ROOM_1]));
+  json += ',';
+  json += String(static_cast<int>(lastCheckinSlot[ROOM_2]));
+  json += "],\"roomProbabilities\":[";
+  appendRoomProbabilityArray(json, ROOM_1, requestedDay);
+  json += ',';
+  appendRoomProbabilityArray(json, ROOM_2, requestedDay);
   json += "]}";
+
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
 }
 
 void startDashboard() {
   WiFi.mode(WIFI_AP);
-  bool started = WiFi.softAP(ACCESS_POINT_NAME, ACCESS_POINT_PASSWORD);
-
-  if (!started) {
-    Serial.println("WARNING: Wi-Fi access point failed to start.");
+  if (!WiFi.softAP("HVAC-Bayesian-Demo", "hvacdemo")) {
+    Serial.println("WARNING: Wi-Fi access point failed.");
     return;
   }
 
@@ -999,29 +1170,38 @@ void startDashboard() {
   });
   server.begin();
 
-  Serial.println("Live chart is ready:");
-  Serial.printf("  Wi-Fi: %s\n", ACCESS_POINT_NAME);
-  Serial.printf("  Password: %s\n", ACCESS_POINT_PASSWORD);
-  Serial.printf("  Browser: http://%s/\n", WiFi.softAPIP().toString().c_str());
+  Serial.println("Dashboard ready:");
+  Serial.println("  Wi-Fi: HVAC-Bayesian-Demo");
+  Serial.println("  Password: hvacdemo");
+  Serial.printf("  Browser: http://%s/\n",
+                WiFi.softAPIP().toString().c_str());
 }
 
 // ---------------------------------------------------------------------------
-// Arduino entry points
+// Arduino setup and loop
 // ---------------------------------------------------------------------------
 
 void setup() {
   Serial.begin(115200);
   delay(400);
 
-  // Start the single MFRC522 reader on the ESP32's VSPI pins. The SS/SDA pin
-  // is explicitly GPIO 21, matching the supplied RFID code.
   SPI.begin(RFID_SCK_PIN, RFID_MISO_PIN, RFID_MOSI_PIN, RFID_SS_PIN);
   rfid.PCD_Init();
   delay(4);
-  Serial.println("MFRC522 reader initialized. Waiting for an authorized card.");
+  Serial.println("One MFRC522 reader initialized.");
+
+  // ESP32Servo uses a 50 Hz control signal. The 500-2400 microsecond limits
+  // work with common 180-degree hobby servos.
+  airflowServo.setPeriodHertz(50);
+  airflowServo.attach(SERVO_SIGNAL_PIN, 500, 2400);
+  setServoAngle(SERVO_BOTH_ROOMS_ANGLE);
 
   preferences.begin("hvac-model", false);
   loadModel();
+
+  for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
+    roomRuntime[room].lastPrestartForecastSlot = -1;
+  }
 
   simulationStartedAtMs = millis();
   activeAbsoluteSlot = absoluteSlotNow();
@@ -1036,7 +1216,7 @@ void loop() {
   serviceSimulationClock();
   serviceRfidReader();
   serviceSerial();
-  serviceAcController();
+  serviceRoomController();
   server.handleClient();
   delay(2);
 }
