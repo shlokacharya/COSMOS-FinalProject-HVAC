@@ -2,23 +2,31 @@
   Two-room Bayesian HVAC controller for an ESP32
 
   One MFRC522 reader accepts two authorized cards:
-    Person A card -> Room 1
-    Person B card -> Room 2
+    Person A card -> Room A
+    Person B card -> Room B
 
-  Each room has its own 5-day x 48-slot Bayesian arrival model. A card scan
-  updates only that room's model and holds that room active for three simulated
-  hours. After the initial two-week learning phase, each room can also become
-  active for a 30-minute pre-start when its own probability exceeds the common
-  threshold.
+  Both rooms use the same repeated-day timeline. The learning phase lasts five
+  simulated repetitions, with 48 half-hour slots in each repetition. A card
+  scan updates only that room's model and holds that room active for up to three
+  simulated hours. After learning, a room can also become active for a
+  30-minute pre-start when its probability exceeds the common threshold.
 
-  Airflow servo positions:
-    Room 1 only -> 135 degrees
-    Room 2 only -> 45 degrees
+  Main airflow servo positions:
+    Room A only -> 135 degrees
+    Room B only -> 45 degrees
     Both rooms  -> 90 degrees
     AC off      -> 90-degree parked position
 
+  Two ultrasonic sensors inside Room B direct its downstream airflow servo:
+    Room B left  -> directs Room B airflow left
+    Room B right -> directs Room B airflow right
+
+  These sensors never turn on the AC. Their readings control airflow only while
+  Room B has an active RFID check-in; detections during pre-start are ignored.
+
   The AC itself remains simulated and is reported in Serial Monitor and on the
-  browser dashboard. The MFRC522 and servo are physical devices.
+  browser dashboard. The MFRC522, two ultrasonic sensors, and two servos are
+  physical devices.
 */
 
 #include <SPI.h>
@@ -36,23 +44,21 @@ constexpr uint8_t ROOM_COUNT = 2;
 constexpr uint8_t ROOM_1 = 0;
 constexpr uint8_t ROOM_2 = 1;
 
-const char *ROOM_NAMES[ROOM_COUNT] = {"Room 1", "Room 2"};
+const char *ROOM_NAMES[ROOM_COUNT] = {"Room A", "Room B"};
 
-// One simulated day is 48 real seconds:
-//   one 30-minute slot = 1 real second
-//   one simulated hour = 2 real seconds
+// One repeated simulated day is 48 x 5 seconds = 240 seconds.
+// Each 5 real seconds represents one simulated 30-minute slot.
+// Five training repetitions therefore take 20 real minutes.
 constexpr uint32_t REAL_MILLISECONDS_PER_SLOT = 1000;
 constexpr uint16_t MINUTES_PER_SLOT = 30;
 constexpr uint8_t SLOTS_PER_DAY = 48;
-constexpr uint8_t WEEKDAY_COUNT = 5;
-constexpr uint16_t INITIAL_TRAINING_DAYS = 10;
+constexpr uint8_t WEEKDAY_COUNT = 1;
+constexpr uint16_t INITIAL_TRAINING_DAYS = 5;
 
 constexpr uint16_t RFID_ROOM_HOLD_MINUTES = 180;
 constexpr uint16_t PRESTART_HOLD_MINUTES = 30;
 
-const char *WEEKDAY_NAMES[WEEKDAY_COUNT] = {
-  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"
-};
+const char *WEEKDAY_NAMES[WEEKDAY_COUNT] = {"Repeated Day"};
 
 // ---------------------------------------------------------------------------
 // One MFRC522 reader
@@ -81,7 +87,7 @@ struct AuthorizedCard {
   uint8_t room;
 };
 
-// Person A is assigned to Room 1 and Person B is assigned to Room 2.
+// Person A is assigned to Room A and Person B is assigned to Room B.
 const AuthorizedCard AUTHORIZED_CARDS[] = {
   {"Person A", "69 28 EE 1F", ROOM_1},
   {"Person B", "E5 5C 71 9E", ROOM_2}
@@ -96,17 +102,63 @@ uint32_t lastRfidScanMs = 0;
 constexpr uint32_t SAME_CARD_COOLDOWN_MS = 2000;
 
 // ---------------------------------------------------------------------------
-// Airflow servo
+// Airflow servos
 // ---------------------------------------------------------------------------
 
-// Change this if GPIO 25 is unavailable on your ESP32 board.
-constexpr uint8_t SERVO_SIGNAL_PIN = 25;
+// The main servo routes air between Room A and Room B.
+constexpr uint8_t MAIN_SERVO_SIGNAL_PIN = 25;
 constexpr uint8_t SERVO_ROOM_2_ANGLE = 45;
 constexpr uint8_t SERVO_BOTH_ROOMS_ANGLE = 90;
 constexpr uint8_t SERVO_ROOM_1_ANGLE = 135;
 
 Servo airflowServo;
 int currentServoAngle = -1;
+
+// The second servo is inside Room B and splits its air left/right.
+constexpr uint8_t ROOM_B_SERVO_SIGNAL_PIN = 26;
+constexpr uint8_t ROOM_B_SERVO_RIGHT_ANGLE = 45;
+constexpr uint8_t ROOM_B_SERVO_BOTH_ANGLE = 90;
+constexpr uint8_t ROOM_B_SERVO_LEFT_ANGLE = 135;
+
+Servo roomBSplitServo;
+int currentRoomBServoAngle = -1;
+
+// ---------------------------------------------------------------------------
+// Two Room B interior ultrasonic sensors
+// ---------------------------------------------------------------------------
+
+// These pins do not overlap the RFID SPI bus or either servo.
+// IMPORTANT: HC-SR04 Echo is normally 5 V. Use a voltage divider or level
+// shifter on every Echo line because ESP32 GPIO pins are 3.3 V only.
+constexpr uint8_t ULTRASONIC_COUNT = 2;
+constexpr uint8_t SENSOR_ROOM_B_LEFT = 0;
+constexpr uint8_t SENSOR_ROOM_B_RIGHT = 1;
+
+struct UltrasonicSensor {
+  const char *name;
+  uint8_t triggerPin;
+  uint8_t echoPin;
+  float detectionDistanceCm;
+  float filteredDistanceCm;
+  bool occupied;
+  uint8_t nearVotes;
+  uint8_t clearVotes;
+};
+
+UltrasonicSensor ultrasonic[ULTRASONIC_COUNT] = {
+  {"Room B left", 35, 34, 15.0F, -1.0F, false, 0, 0},
+  {"Room B right", 27, 33, 15.0F, -1.0F, false, 0, 0}
+};
+
+constexpr float ULTRASONIC_FILTER_ALPHA = 0.50F;
+constexpr float ULTRASONIC_HYSTERESIS_CM = 2.0F;
+constexpr uint8_t ULTRASONIC_REQUIRED_VOTES = 6;
+constexpr uint32_t ULTRASONIC_SAMPLE_INTERVAL_MS = 50;
+constexpr uint32_t ULTRASONIC_ECHO_TIMEOUT_US = 25000;
+constexpr float SOUND_SPEED_CM_PER_US = 0.0343F;
+
+uint8_t nextUltrasonicSensor = 0;
+uint32_t lastUltrasonicSampleMs = 0;
 
 // ---------------------------------------------------------------------------
 // Bayesian model
@@ -133,7 +185,7 @@ struct SavedModel {
 };
 
 constexpr uint32_t MODEL_MAGIC = 0x48564143;
-constexpr uint16_t MODEL_VERSION = 2;
+constexpr uint16_t MODEL_VERSION = 3;
 
 SavedModel model;
 Preferences preferences;
@@ -149,6 +201,12 @@ struct RoomRuntime {
 };
 
 RoomRuntime roomRuntime[ROOM_COUNT];
+
+// These flags are deliberately separate from the raw sensor state. If a Room B
+// interior sensor sees something before anybody checks in, that detection is
+// ignored and cannot start controlling the split servo later.
+bool roomBLeftAuthorizedOccupied = false;
+bool roomBRightAuthorizedOccupied = false;
 
 WebServer server(80);
 String serialInput;
@@ -222,7 +280,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
     }
     .vent-heading h2 { margin:0; font-size:1.05rem; }
     .vent-heading span { color:var(--muted); font-size:.85rem; }
-    .vent-diagram { display:block; width:100%; height:auto; max-height:320px; }
+    .vent-diagram { display:block; width:100%; height:auto; max-height:390px; }
     .room-box { fill:var(--surface2); stroke:var(--grid); stroke-width:2; }
     .room-box.active-room1 { stroke:var(--room1); }
     .room-box.active-room2 { stroke:var(--room2); }
@@ -233,8 +291,12 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
       fill:none; stroke:var(--grid); stroke-width:12; stroke-linecap:round;
       stroke-dasharray:10 14; opacity:.45;
     }
-    .flow-path.room1-flow.flowing { stroke:var(--room1); opacity:1; animation:airMove .65s linear infinite; }
-    .flow-path.room2-flow.flowing { stroke:var(--room2); opacity:1; animation:airMove .65s linear infinite; }
+    .flow-path.room-a-flow.flowing { stroke:var(--room1); opacity:1; animation:airMove .65s linear infinite; }
+    .flow-path.room-b-flow.flowing,
+    .flow-path.room-b-left-flow.flowing,
+    .flow-path.room-b-right-flow.flowing {
+      stroke:var(--room2); opacity:1; animation:airMove .65s linear infinite;
+    }
     .servo-hub { fill:var(--metal); stroke:var(--bg); stroke-width:3; }
     .servo-vane {
       stroke:var(--metal); stroke-width:14; stroke-linecap:round;
@@ -242,15 +304,17 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
     }
     .fan-ring { fill:var(--surface2); stroke:var(--air); stroke-width:3; }
     .fan-blade { fill:var(--air); opacity:.85; }
-    .fan-rotor { transform-origin:450px 226px; }
+    .fan-rotor { transform-origin:430px 180px; }
     .fan-rotor.running { animation:fanSpin .8s linear infinite; }
     .ac-label { fill:var(--text); font:600 14px system-ui,sans-serif; }
     .angle-readout { fill:var(--air); font:600 15px system-ui,sans-serif; }
     @keyframes airMove { to { stroke-dashoffset:-48; } }
     @keyframes fanSpin { to { transform:rotate(360deg); } }
     @media (prefers-reduced-motion:reduce) {
-      .flow-path.room1-flow.flowing,
-      .flow-path.room2-flow.flowing,
+      .flow-path.room-a-flow.flowing,
+      .flow-path.room-b-flow.flowing,
+      .flow-path.room-b-left-flow.flowing,
+      .flow-path.room-b-right-flow.flowing,
       .fan-rotor.running { animation:none; }
       .servo-vane { transition:none; }
     }
@@ -261,14 +325,15 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
 <body>
 <main>
   <h1>Two-room Bayesian HVAC</h1>
-  <p class="subtitle">Independent arrival probabilities and shared airflow control</p>
+  <p class="subtitle">Repeated-day arrival learning with two-stage airflow control</p>
 
   <section class="status-grid" aria-label="System status">
     <div class="card"><div class="label">Simulated time</div><div class="value" id="time">Connecting...</div></div>
     <div class="card"><div class="label">AC</div><div class="value" id="ac">-</div></div>
-    <div class="card"><div class="label">Airflow servo</div><div class="value" id="servo">-</div></div>
-    <div class="card"><div class="label">Room 1</div><div class="value" id="room1">-</div></div>
-    <div class="card"><div class="label">Room 2</div><div class="value" id="room2">-</div></div>
+    <div class="card"><div class="label">Main servo</div><div class="value" id="servo">-</div></div>
+    <div class="card"><div class="label">Room B split servo</div><div class="value" id="room-b-servo">-</div></div>
+    <div class="card"><div class="label">Room A</div><div class="value" id="room1">-</div></div>
+    <div class="card"><div class="label">Room B</div><div class="value" id="room2">-</div></div>
     <div class="card"><div class="label">Learning phase</div><div class="value" id="phase">-</div></div>
   </section>
 
@@ -277,7 +342,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
       <h2 id="vent-title">Live airflow position</h2>
       <span id="vent-detail">Waiting for controller...</span>
     </div>
-    <svg class="vent-diagram" id="vent-diagram" viewBox="0 0 900 300"
+    <svg class="vent-diagram" id="vent-diagram" viewBox="0 0 1000 360"
          role="img" aria-label="Live airflow vent diagram">
       <defs>
         <filter id="ventGlow" x="-60%" y="-60%" width="220%" height="220%">
@@ -286,52 +351,62 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
         </filter>
       </defs>
 
-      <rect id="room1-box" class="room-box" x="30" y="36" width="245" height="112" rx="18"/>
-      <text class="room-label" x="152" y="78" text-anchor="middle">ROOM 1</text>
-      <text class="room-status" id="room1-diagram-status" x="152" y="112" text-anchor="middle">Off</text>
-      <text class="room-status" x="152" y="134" text-anchor="middle">135 degrees</text>
+      <rect id="room1-box" class="room-box" x="20" y="112" width="220" height="136" rx="18"/>
+      <text class="room-label" x="130" y="154" text-anchor="middle">ROOM A</text>
+      <text class="room-status" id="room1-diagram-status" x="130" y="184" text-anchor="middle">Off</text>
+      <text class="room-status" x="130" y="210" text-anchor="middle">Main servo: 135 degrees</text>
+      <rect class="duct-body" x="28" y="166" width="34" height="28" rx="5"/>
 
-      <rect id="room2-box" class="room-box" x="625" y="36" width="245" height="112" rx="18"/>
-      <text class="room-label" x="748" y="78" text-anchor="middle">ROOM 2</text>
-      <text class="room-status" id="room2-diagram-status" x="748" y="112" text-anchor="middle">Off</text>
-      <text class="room-status" x="748" y="134" text-anchor="middle">45 degrees</text>
+      <rect id="room2-box" class="room-box" x="640" y="20" width="340" height="320" rx="22"/>
+      <text class="room-label" x="700" y="54">ROOM B</text>
+      <text class="room-status" id="room2-diagram-status" x="700" y="79">Off</text>
+      <text class="room-status" id="room-b-sensor-state" x="700" y="102">Interior sensors: clear</text>
+      <text class="room-status" x="912" y="63" text-anchor="middle">LEFT ZONE</text>
+      <text class="room-status" x="912" y="304" text-anchor="middle">RIGHT ZONE</text>
+      <rect class="duct-body" x="940" y="70" width="28" height="48" rx="5"/>
+      <rect class="duct-body" x="940" y="242" width="28" height="48" rx="5"/>
 
-      <path class="duct-body" d="M405 284 L405 178 L266 119 L276 81 L450 151 L624 81 L634 119 L495 178 L495 284 Z"/>
-      <path id="room1-flow" class="flow-path room1-flow" d="M450 250 L450 176 Q350 152 242 100"/>
-      <path id="room2-flow" class="flow-path room2-flow" d="M450 250 L450 176 Q550 152 658 100"/>
+      <path class="duct-body" d="M56 158 H398 V132 H462 V158 H748 V124 H782 V236 H748 V202 H462 V228 H398 V202 H56 Z"/>
+      <path class="duct-body" d="M765 180 Q840 170 945 94 L963 115 Q855 204 775 207 Z"/>
+      <path class="duct-body" d="M765 180 Q840 190 945 266 L963 245 Q855 156 775 153 Z"/>
 
-      <line id="servo-vane" class="servo-vane" x1="450" y1="181" x2="450" y2="105"/>
-      <circle class="servo-hub" cx="450" cy="181" r="15"/>
-      <text id="angle-readout" class="angle-readout" x="450" y="86" text-anchor="middle">90 degrees</text>
+      <path id="room1-flow" class="flow-path room-a-flow" d="M414 180 H54"/>
+      <path id="room2-flow" class="flow-path room-b-flow" d="M446 180 H765"/>
+      <path id="room-b-left-flow" class="flow-path room-b-left-flow" d="M765 180 Q850 166 955 94"/>
+      <path id="room-b-right-flow" class="flow-path room-b-right-flow" d="M765 180 Q850 194 955 266"/>
 
-      <circle class="fan-ring" cx="450" cy="226" r="37"/>
+      <line id="servo-vane" class="servo-vane" x1="535" y1="180" x2="535" y2="126"/>
+      <circle class="servo-hub" cx="535" cy="180" r="14"/>
+      <text id="angle-readout" class="angle-readout" x="535" y="114" text-anchor="middle">Main 90 degrees</text>
+
+      <line id="room-b-servo-vane" class="servo-vane" x1="765" y1="180" x2="820" y2="180"/>
+      <circle class="servo-hub" cx="765" cy="180" r="14"/>
+      <text id="room-b-angle-readout" class="angle-readout" x="765" y="224" text-anchor="middle">Split 90 degrees</text>
+
+      <circle class="fan-ring" cx="430" cy="180" r="38"/>
       <g id="fan-rotor" class="fan-rotor">
-        <path class="fan-blade" d="M450 223 C443 194 464 187 469 196 C473 204 462 216 450 223Z"/>
-        <path class="fan-blade" d="M453 226 C482 219 489 240 480 245 C472 249 460 238 453 226Z"/>
-        <path class="fan-blade" d="M447 229 C418 236 411 215 420 210 C428 206 440 217 447 229Z"/>
-        <circle class="servo-hub" cx="450" cy="226" r="8"/>
+        <path class="fan-blade" d="M430 177 C423 148 444 141 449 150 C453 158 442 170 430 177Z"/>
+        <path class="fan-blade" d="M433 180 C462 173 469 194 460 199 C452 203 440 192 433 180Z"/>
+        <path class="fan-blade" d="M427 183 C398 190 391 169 400 164 C408 160 420 171 427 183Z"/>
+        <circle class="servo-hub" cx="430" cy="180" r="8"/>
       </g>
-      <text id="ac-diagram-label" class="ac-label" x="450" y="286" text-anchor="middle">AC OFF</text>
+      <text id="ac-diagram-label" class="ac-label" x="430" y="244" text-anchor="middle">AC OFF</text>
     </svg>
   </section>
 
   <section class="card">
     <div class="toolbar">
-      <label for="day">Chart weekday:
+      <label for="day">Chart pattern:
         <select id="day">
-          <option value="0">Monday</option>
-          <option value="1">Tuesday</option>
-          <option value="2">Wednesday</option>
-          <option value="3">Thursday</option>
-          <option value="4">Friday</option>
+          <option value="0">Repeated Day</option>
         </select>
       </label>
       <span id="connection">Waiting for ESP32...</span>
     </div>
-    <canvas id="chart" role="img" aria-label="Room 1 and Room 2 arrival probability by half-hour"></canvas>
+    <canvas id="chart" role="img" aria-label="Room A and Room B arrival probability by half-hour"></canvas>
     <div class="legend">
-      <span class="key"><span class="line"></span>Room 1 probability</span>
-      <span class="key"><span class="line room2"></span>Room 2 probability</span>
+      <span class="key"><span class="line"></span>Room A probability</span>
+      <span class="key"><span class="line room2"></span>Room B probability</span>
       <span class="key"><span class="line now"></span>Current time</span>
     </div>
   </section>
@@ -446,6 +521,8 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
       document.getElementById('ac').textContent = data.acOn ? 'ON' : 'OFF';
       document.getElementById('servo').textContent =
         `${data.servoAngle} degrees - ${data.airflow}`;
+      document.getElementById('room-b-servo').textContent =
+        `${data.roomBServoAngle} degrees - ${data.roomBDistribution}`;
       document.getElementById('room1').textContent =
         `${data.roomState[0]} - forecast ${Math.round(data.forecastProbability[0] * 100)}%`;
       document.getElementById('room2').textContent =
@@ -461,23 +538,35 @@ const char DASHBOARD_HTML[] PROGMEM = R"HTML(
       const displayRotation = 90 - data.servoAngle;
       document.getElementById('servo-vane').style.transform =
         `rotate(${displayRotation}deg)`;
-      document.getElementById('servo-vane').style.transformOrigin = '450px 181px';
+      document.getElementById('servo-vane').style.transformOrigin = '535px 180px';
       document.getElementById('angle-readout').textContent =
-        `${data.servoAngle} degrees`;
+        `Main ${data.servoAngle} degrees`;
+      const roomBDisplayRotation = 90 - data.roomBServoAngle;
+      document.getElementById('room-b-servo-vane').style.transform =
+        `rotate(${roomBDisplayRotation}deg)`;
+      document.getElementById('room-b-servo-vane').style.transformOrigin = '765px 180px';
+      document.getElementById('room-b-angle-readout').textContent =
+        `Split ${data.roomBServoAngle} degrees`;
       document.getElementById('room1-flow').classList.toggle('flowing', room1Active && data.acOn);
       document.getElementById('room2-flow').classList.toggle('flowing', room2Active && data.acOn);
+      document.getElementById('room-b-left-flow').classList.toggle(
+        'flowing', data.roomBFlowLeft && data.acOn);
+      document.getElementById('room-b-right-flow').classList.toggle(
+        'flowing', data.roomBFlowRight && data.acOn);
       document.getElementById('room1-box').classList.toggle('active-room1', room1Active);
       document.getElementById('room2-box').classList.toggle('active-room2', room2Active);
       document.getElementById('room1-diagram-status').textContent = data.roomState[0];
       document.getElementById('room2-diagram-status').textContent = data.roomState[1];
+      document.getElementById('room-b-sensor-state').textContent =
+        `Interior sensors: ${data.roomBSensorState}`;
       document.getElementById('fan-rotor').classList.toggle('running', data.acOn);
       document.getElementById('ac-diagram-label').textContent =
         data.acOn ? 'AC ON' : 'AC OFF';
       document.getElementById('vent-detail').textContent =
-        `${data.servoAngle} degrees - airflow ${data.airflow}`;
+        `Main: ${data.airflow} | Room B: ${data.roomBDistribution}`;
       document.getElementById('vent-diagram').setAttribute(
         'aria-label',
-        `AC ${data.acOn ? 'on' : 'off'}, servo ${data.servoAngle} degrees, airflow ${data.airflow}`
+        `AC ${data.acOn ? 'on' : 'off'}, main airflow ${data.airflow}, Room B ${data.roomBDistribution}`
       );
       drawChart(data);
     } catch (error) {
@@ -507,7 +596,8 @@ uint64_t absoluteSlotNow() {
 }
 
 uint8_t weekdayForAbsoluteSlot(uint64_t absoluteSlot) {
-  return static_cast<uint8_t>((absoluteSlot / SLOTS_PER_DAY) % WEEKDAY_COUNT);
+  (void)absoluteSlot;
+  return 0;
 }
 
 uint8_t slotWithinDay(uint64_t absoluteSlot) {
@@ -614,7 +704,7 @@ void loadModel() {
     Serial.println("Started a new two-room Bayesian model.");
     Serial.println("The previous one-room model cannot be reused.");
   } else {
-    Serial.printf("Loaded two-room model with %u completed weekdays.\n",
+    Serial.printf("Loaded repeated-day model with %u completed repetitions.\n",
                   model.completedDays);
   }
 }
@@ -651,8 +741,8 @@ uint64_t roomMinutesRemaining(uint8_t room, uint64_t nowMinute) {
 
 const char *airflowText(bool room1Active, bool room2Active) {
   if (room1Active && room2Active) return "both rooms";
-  if (room1Active) return "Room 1";
-  if (room2Active) return "Room 2";
+  if (room1Active) return "Room A";
+  if (room2Active) return "Room B";
   return "parked";
 }
 
@@ -661,6 +751,61 @@ void setServoAngle(int angle) {
   currentServoAngle = angle;
   airflowServo.write(angle);
   Serial.printf("SERVO: %d degrees.\n", angle);
+}
+
+void setRoomBServoAngle(int angle) {
+  if (currentRoomBServoAngle == angle) return;
+  currentRoomBServoAngle = angle;
+  roomBSplitServo.write(angle);
+  Serial.printf("ROOM B SPLIT SERVO: %d degrees.\n", angle);
+}
+
+bool roomBFlowToLeft(uint64_t nowMinute) {
+  if (!roomIsActive(ROOM_2, nowMinute)) return false;
+  bool noAuthorizedSide =
+    !roomBLeftAuthorizedOccupied && !roomBRightAuthorizedOccupied;
+  return !roomRfidActive(ROOM_2, nowMinute) ||
+         roomBLeftAuthorizedOccupied || noAuthorizedSide;
+}
+
+bool roomBFlowToRight(uint64_t nowMinute) {
+  if (!roomIsActive(ROOM_2, nowMinute)) return false;
+  bool noAuthorizedSide =
+    !roomBLeftAuthorizedOccupied && !roomBRightAuthorizedOccupied;
+  return !roomRfidActive(ROOM_2, nowMinute) ||
+         roomBRightAuthorizedOccupied || noAuthorizedSide;
+}
+
+const char *roomBDistributionText(uint64_t nowMinute) {
+  if (!roomIsActive(ROOM_2, nowMinute)) return "parked";
+  bool left = roomBFlowToLeft(nowMinute);
+  bool right = roomBFlowToRight(nowMinute);
+  if (left && right) return "both sides";
+  if (left) return "left side";
+  if (right) return "right side";
+  return "parked";
+}
+
+const char *roomBSensorStateText() {
+  if (roomBLeftAuthorizedOccupied &&
+      roomBRightAuthorizedOccupied) return "left + right";
+  if (roomBLeftAuthorizedOccupied) return "left";
+  if (roomBRightAuthorizedOccupied) return "right";
+  return "clear";
+}
+
+void updateRoomBSplitServo(uint64_t nowMinute) {
+  bool left = roomBFlowToLeft(nowMinute);
+  bool right = roomBFlowToRight(nowMinute);
+  int targetAngle = ROOM_B_SERVO_BOTH_ANGLE;
+
+  if (left && !right) {
+    targetAngle = ROOM_B_SERVO_LEFT_ANGLE;
+  } else if (right && !left) {
+    targetAngle = ROOM_B_SERVO_RIGHT_ANGLE;
+  }
+
+  setRoomBServoAngle(targetAngle);
 }
 
 void updateAcAndAirflow() {
@@ -682,10 +827,13 @@ void updateAcAndAirflow() {
   }
 
   setServoAngle(targetAngle);
+  updateRoomBSplitServo(nowMinute);
 }
 
 void confirmRoomByRfid(uint8_t room) {
   uint64_t nowMinute = simulatedMinutesNow();
+
+  // Every valid scan restarts the three-hour failsafe from that scan.
   roomRuntime[room].rfidUntilMinute =
     nowMinute + RFID_ROOM_HOLD_MINUTES;
   roomRuntime[room].prestartUntilMinute = 0;
@@ -697,6 +845,14 @@ void confirmRoomByRfid(uint8_t room) {
 
 void serviceRoomController() {
   uint64_t nowMinute = simulatedMinutesNow();
+
+  // Interior detections cannot survive after the Room B RFID timer expires.
+  if (!roomRfidActive(ROOM_2, nowMinute) &&
+      (roomBLeftAuthorizedOccupied ||
+       roomBRightAuthorizedOccupied)) {
+    roomBLeftAuthorizedOccupied = false;
+    roomBRightAuthorizedOccupied = false;
+  }
 
   if (model.completedDays >= INITIAL_TRAINING_DAYS) {
     uint64_t forecastSlot =
@@ -767,11 +923,11 @@ void serviceSimulationClock() {
       if (model.completedDays <= INITIAL_TRAINING_DAYS) {
         saveModel();
       }
-      Serial.printf("Completed simulated weekday %u.\n",
+      Serial.printf("Completed repeated-day training pass %u.\n",
                     model.completedDays);
       if (model.completedDays == INITIAL_TRAINING_DAYS) {
         Serial.println(
-          "Two-week learning complete. Two-room pre-start is enabled.");
+          "Five repeated-day learning passes complete. Pre-start is enabled.");
       }
     }
 
@@ -883,25 +1039,135 @@ void serviceRfidReader() {
 }
 
 // ---------------------------------------------------------------------------
+// Ultrasonic input
+// ---------------------------------------------------------------------------
+
+float readUltrasonicDistanceCm(UltrasonicSensor &sensor) {
+  digitalWrite(sensor.triggerPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(sensor.triggerPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(sensor.triggerPin, LOW);
+
+  uint32_t duration =
+    pulseIn(sensor.echoPin, HIGH, ULTRASONIC_ECHO_TIMEOUT_US);
+  if (duration == 0) return -1.0F;
+  return duration * SOUND_SPEED_CM_PER_US / 2.0F;
+}
+
+void handleUltrasonicTransition(uint8_t sensorIndex, bool nowOccupied) {
+  // Room B's two interior sensors control only the Room B split servo. They
+  // never turn on the AC or create a Room B demand by themselves.
+  bool *authorizedOccupied =
+    sensorIndex == SENSOR_ROOM_B_LEFT
+      ? &roomBLeftAuthorizedOccupied
+      : &roomBRightAuthorizedOccupied;
+
+  if (!nowOccupied) {
+    if (*authorizedOccupied) {
+      *authorizedOccupied = false;
+      Serial.printf("[ULTRASONIC] %s cleared.\n",
+                    ultrasonic[sensorIndex].name);
+      updateAcAndAirflow();
+    }
+    return;
+  }
+
+  uint64_t nowMinute = simulatedMinutesNow();
+  if (!roomRfidActive(ROOM_2, nowMinute)) {
+    *authorizedOccupied = false;
+    Serial.printf(
+      "[ULTRASONIC] %s detection ignored: nobody checked into Room B.\n",
+      ultrasonic[sensorIndex].name);
+    return;
+  }
+
+  *authorizedOccupied = true;
+  Serial.printf("[ULTRASONIC] %s occupied.\n",
+                ultrasonic[sensorIndex].name);
+  updateAcAndAirflow();
+}
+
+void processUltrasonicReading(uint8_t sensorIndex, float rawDistanceCm) {
+  UltrasonicSensor &sensor = ultrasonic[sensorIndex];
+  bool nearObject = false;
+
+  if (rawDistanceCm > 0.0F) {
+    if (sensor.filteredDistanceCm < 0.0F) {
+      sensor.filteredDistanceCm = rawDistanceCm;
+    } else {
+      sensor.filteredDistanceCm =
+        ULTRASONIC_FILTER_ALPHA * rawDistanceCm +
+        (1.0F - ULTRASONIC_FILTER_ALPHA) *
+        sensor.filteredDistanceCm;
+    }
+
+    float threshold = sensor.detectionDistanceCm;
+    if (sensor.occupied) threshold += ULTRASONIC_HYSTERESIS_CM;
+    nearObject = sensor.filteredDistanceCm < threshold;
+  }
+
+  if (nearObject) {
+    if (sensor.nearVotes < ULTRASONIC_REQUIRED_VOTES) {
+      sensor.nearVotes++;
+    }
+    sensor.clearVotes = 0;
+  } else {
+    if (sensor.clearVotes < ULTRASONIC_REQUIRED_VOTES) {
+      sensor.clearVotes++;
+    }
+    sensor.nearVotes = 0;
+  }
+
+  if (!sensor.occupied &&
+      sensor.nearVotes >= ULTRASONIC_REQUIRED_VOTES) {
+    sensor.occupied = true;
+    handleUltrasonicTransition(sensorIndex, true);
+  } else if (sensor.occupied &&
+             sensor.clearVotes >= ULTRASONIC_REQUIRED_VOTES) {
+    sensor.occupied = false;
+    handleUltrasonicTransition(sensorIndex, false);
+  }
+}
+
+void serviceUltrasonicSensors() {
+  uint32_t nowMs = millis();
+  if (nowMs - lastUltrasonicSampleMs <
+      ULTRASONIC_SAMPLE_INTERVAL_MS) {
+    return;
+  }
+  lastUltrasonicSampleMs = nowMs;
+
+  // Read only one sensor per pass. This avoids four pulseIn() waits in a row
+  // and keeps the dashboard and RFID reader responsive.
+  uint8_t sensorIndex = nextUltrasonicSensor;
+  nextUltrasonicSensor =
+    static_cast<uint8_t>((nextUltrasonicSensor + 1) %
+                         ULTRASONIC_COUNT);
+  float rawDistanceCm =
+    readUltrasonicDistanceCm(ultrasonic[sensorIndex]);
+  processUltrasonicReading(sensorIndex, rawDistanceCm);
+}
+
+// ---------------------------------------------------------------------------
 // Serial commands
 // ---------------------------------------------------------------------------
 
 int8_t parseRoom(String text) {
   text.trim();
   text.toUpperCase();
-  if (text == "ROOM1" || text == "R1" || text == "1") return ROOM_1;
-  if (text == "ROOM2" || text == "R2" || text == "2") return ROOM_2;
+  if (text == "ROOM1" || text == "ROOMA" ||
+      text == "R1" || text == "A" || text == "1") return ROOM_1;
+  if (text == "ROOM2" || text == "ROOMB" ||
+      text == "R2" || text == "B" || text == "2") return ROOM_2;
   return -1;
 }
 
 int8_t parseWeekday(String text) {
   text.trim();
   text.toUpperCase();
-  if (text == "MON" || text == "MONDAY") return 0;
-  if (text == "TUE" || text == "TUESDAY") return 1;
-  if (text == "WED" || text == "WEDNESDAY") return 2;
-  if (text == "THU" || text == "THURSDAY") return 3;
-  if (text == "FRI" || text == "FRIDAY") return 4;
+  if (text == "DAY" || text == "REPEATED" ||
+      text == "MON" || text == "MONDAY") return 0;
   return -1;
 }
 
@@ -918,7 +1184,7 @@ void printHelp() {
   Serial.println();
   Serial.println("Commands:");
   Serial.println("  STATUS");
-  Serial.println("  MODEL ROOM1 MON 08:30");
+  Serial.println("  MODEL ROOMA DAY 08:30");
   Serial.println("  THRESHOLD 0.20");
   Serial.println("  FORGET 0.90");
   Serial.println("  LEAD 30");
@@ -938,7 +1204,7 @@ void printStatus() {
 
   Serial.println();
   printCurrentTimeLine();
-  Serial.printf("Training days: %u/%u\n",
+  Serial.printf("Training repetitions: %u/%u\n",
                 model.completedDays, INITIAL_TRAINING_DAYS);
 
   for (uint8_t room = 0; room < ROOM_COUNT; ++room) {
@@ -952,6 +1218,15 @@ void printStatus() {
 
   Serial.printf("Threshold %.1f%% | Servo %d degrees\n",
                 model.startThreshold * 100.0F, currentServoAngle);
+  Serial.printf(
+    "Room B split servo %d degrees (%s)\n",
+    currentRoomBServoAngle, roomBDistributionText(nowMinute));
+  for (uint8_t sensor = 0; sensor < ULTRASONIC_COUNT; ++sensor) {
+    Serial.printf(
+      "%s: %.1f cm, %s\n", ultrasonic[sensor].name,
+      ultrasonic[sensor].filteredDistanceCm,
+      ultrasonic[sensor].occupied ? "detected" : "clear");
+  }
   Serial.println();
 }
 
@@ -961,7 +1236,7 @@ void inspectModelCommand(const String &arguments) {
     ? arguments.indexOf(' ', firstSpace + 1) : -1;
 
   if (firstSpace < 0 || secondSpace < 0) {
-    Serial.println("Use: MODEL ROOM1 MON 08:30");
+    Serial.println("Use: MODEL ROOMA DAY 08:30");
     return;
   }
 
@@ -971,7 +1246,7 @@ void inspectModelCommand(const String &arguments) {
   int8_t slot = parseTimeSlot(arguments.substring(secondSpace + 1));
 
   if (room < 0 || day < 0 || slot < 0) {
-    Serial.println("Invalid model request. Example: MODEL ROOM1 MON 08:30");
+    Serial.println("Invalid model request. Example: MODEL ROOMA DAY 08:30");
     return;
   }
 
@@ -993,6 +1268,8 @@ void resetRuntimeState() {
     roomRuntime[room].prestartUntilMinute = 0;
     roomRuntime[room].lastPrestartForecastSlot = -1;
   }
+  roomBLeftAuthorizedOccupied = false;
+  roomBRightAuthorizedOccupied = false;
   updateAcAndAirflow();
 }
 
@@ -1098,7 +1375,7 @@ void handleDataApi() {
   bool room2Active = roomIsActive(ROOM_2, nowMinute);
 
   String json;
-  json.reserve(2600);
+  json.reserve(3400);
   json += "{\"day\":";
   json += String(requestedDay);
   json += ",\"currentDay\":";
@@ -1111,7 +1388,7 @@ void handleDataApi() {
   json += formatTime(static_cast<uint16_t>(nowMinute % 1440));
   json += "\",\"phase\":\"";
   if (model.completedDays < INITIAL_TRAINING_DAYS) {
-    json += "Learning day ";
+    json += "Training pass ";
     json += String(model.completedDays + 1);
     json += " of ";
     json += String(INITIAL_TRAINING_DAYS);
@@ -1124,9 +1401,25 @@ void handleDataApi() {
   json += acIsOn ? "true" : "false";
   json += ",\"servoAngle\":";
   json += String(currentServoAngle);
+  json += ",\"roomBServoAngle\":";
+  json += String(currentRoomBServoAngle);
   json += ",\"airflow\":\"";
   json += airflowText(room1Active, room2Active);
-  json += "\",\"roomState\":[\"";
+  json += "\",\"roomBDistribution\":\"";
+  json += roomBDistributionText(nowMinute);
+  json += "\",\"roomBFlowLeft\":";
+  json += roomBFlowToLeft(nowMinute) ? "true" : "false";
+  json += ",\"roomBFlowRight\":";
+  json += roomBFlowToRight(nowMinute) ? "true" : "false";
+  json += ",\"roomBSensorState\":\"";
+  json += roomBSensorStateText();
+  json += "\",\"ultrasonicDistanceCm\":[";
+  for (uint8_t sensor = 0; sensor < ULTRASONIC_COUNT; ++sensor) {
+    if (sensor > 0) json += ',';
+    json += String(ultrasonic[sensor].filteredDistanceCm, 1);
+  }
+  json += ']';
+  json += ",\"roomState\":[\"";
   json += roomStateText(ROOM_1, nowMinute);
   json += "\",\"";
   json += roomStateText(ROOM_2, nowMinute);
@@ -1193,8 +1486,19 @@ void setup() {
   // ESP32Servo uses a 50 Hz control signal. The 500-2400 microsecond limits
   // work with common 180-degree hobby servos.
   airflowServo.setPeriodHertz(50);
-  airflowServo.attach(SERVO_SIGNAL_PIN, 500, 2400);
+  airflowServo.attach(MAIN_SERVO_SIGNAL_PIN, 500, 2400);
   setServoAngle(SERVO_BOTH_ROOMS_ANGLE);
+
+  roomBSplitServo.setPeriodHertz(50);
+  roomBSplitServo.attach(ROOM_B_SERVO_SIGNAL_PIN, 500, 2400);
+  setRoomBServoAngle(ROOM_B_SERVO_BOTH_ANGLE);
+
+  for (uint8_t sensor = 0; sensor < ULTRASONIC_COUNT; ++sensor) {
+    pinMode(ultrasonic[sensor].triggerPin, OUTPUT);
+    digitalWrite(ultrasonic[sensor].triggerPin, LOW);
+    pinMode(ultrasonic[sensor].echoPin, INPUT);
+  }
+  Serial.println("Two Room B ultrasonic sensors initialized.");
 
   preferences.begin("hvac-model", false);
   loadModel();
@@ -1215,6 +1519,7 @@ void setup() {
 void loop() {
   serviceSimulationClock();
   serviceRfidReader();
+  serviceUltrasonicSensors();
   serviceSerial();
   serviceRoomController();
   server.handleClient();
