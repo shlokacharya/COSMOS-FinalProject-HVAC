@@ -147,8 +147,7 @@ struct UltrasonicSensor {
 
 UltrasonicSensor ultrasonic[ULTRASONIC_COUNT] = {
   {"Room B left", 35, 34, 15.0F, -1.0F, false, 0, 0},
-  {"Room B right", 27, 33, 15.0F, -1.0F, false, 0, 0},
-  {"Room A, "}
+  {"Room B right", 27, 33, 15.0F, -1.0F, false, 0, 0}
 };
 
 constexpr float ULTRASONIC_FILTER_ALPHA = 0.50F;
