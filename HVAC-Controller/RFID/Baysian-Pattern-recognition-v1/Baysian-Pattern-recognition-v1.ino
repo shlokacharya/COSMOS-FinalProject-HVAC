@@ -44,14 +44,6 @@ constexpr uint8_t ROOM_COUNT = 2;
 constexpr uint8_t ROOM_1 = 0;
 constexpr uint8_t ROOM_2 = 1;
 
-int roomCheckIns[ROOM_COUNT] = {0, 0};
-int roomCheckOuts[ROOM_COUNT] = {0, 0};
-int roomPeopleCount[ROOM_COUNT] = {0, 0};
-int roomUltrasonicCount[ROOM_COUNT] = {0, 0};
-unsigned long lastPeoplePrint = 0;
-unsigned long ultrasonicReadingCount = 0;
-unsigned long lastExitPrint = 0;
-const unsigned long EXIT_PRINT_INTERVAL = 500; // milliseconds
 const char *ROOM_NAMES[ROOM_COUNT] = {"Room A", "Room B"};
 
 // One repeated simulated day is 48 x 5 seconds = 240 seconds.
@@ -155,7 +147,8 @@ struct UltrasonicSensor {
 
 UltrasonicSensor ultrasonic[ULTRASONIC_COUNT] = {
   {"Room B left", 35, 34, 15.0F, -1.0F, false, 0, 0},
-  {"Room B right", 27, 33, 15.0F, -1.0F, false, 0, 0}
+  {"Room B right", 27, 33, 15.0F, -1.0F, false, 0, 0},
+  {"Room A, "}
 };
 
 constexpr float ULTRASONIC_FILTER_ALPHA = 0.50F;
@@ -979,69 +972,6 @@ void finishRfidRead() {
   rfid.PCD_StopCrypto1();
 }
 
-
-
-constexpr float EXIT_DETECTION_MIN_CM = 2.0;
-constexpr float EXIT_DETECTION_MAX_CM = 15.0;
-
-constexpr unsigned long EXIT_CLEAR_TIME = 700;
-
-void updateExitCounter()
-{
-
-  
-  UltrasonicSensor &sensor = ultrasonic[1];
-
-  float distance = sensor.filteredDistanceCm;
-if (millis() - lastExitPrint >= EXIT_PRINT_INTERVAL)
-{
-  lastExitPrint = millis();
-
-  //Serial.print("Exit sensor distance: ");
-  //Serial.println(distance);
-}
-
-  bool detected =
-    distance > 0 &&
-    distance >= EXIT_DETECTION_MIN_CM &&
-    distance <= EXIT_DETECTION_MAX_CM;
-
-
-  if(detected && !sensor.occupied)
-  {
-    sensor.occupied = true;
-
-    roomUltrasonicCount[ROOM_2]++;
-
-    roomCheckOuts[ROOM_2] =
-      max(0,
-      roomUltrasonicCount[ROOM_2] -
-      roomCheckIns[ROOM_2]);
-
-    roomPeopleCount[ROOM_2] =
-      max(0,
-      roomCheckIns[ROOM_2] -
-      roomCheckOuts[ROOM_2]);
-
-
-    Serial.println("Ultrasonic person detected");
-
-    Serial.printf(
-      "Check-ins: %d | Ultrasonic: %d | Check-outs: %d | People: %d\n",
-      roomCheckIns[ROOM_2],
-      roomUltrasonicCount[ROOM_2],
-      roomCheckOuts[ROOM_2],
-      roomPeopleCount[ROOM_2]
-    );
-  }
-
-
-  if(!detected)
-  {
-    sensor.occupied = false;
-  }
-}
-
 void handleAuthorizedRfidCheckin(const AuthorizedCard &card,
                                  const String &uid) {
   serviceSimulationClock();
@@ -1049,12 +979,6 @@ void handleAuthorizedRfidCheckin(const AuthorizedCard &card,
   uint8_t day = weekdayForAbsoluteSlot(activeAbsoluteSlot);
   uint8_t slot = slotWithinDay(activeAbsoluteSlot);
   uint8_t room = card.room;
-  roomCheckIns[room]++;
-
-  roomPeopleCount[room] =
-  max(0,
-  roomCheckIns[room] -
-  roomCheckOuts[room]);
 
   // A scan is a success only for the card's assigned room. The other room
   // receives its own result independently at the end of the time slot.
@@ -1304,21 +1228,6 @@ void printStatus() {
       ultrasonic[sensor].filteredDistanceCm,
       ultrasonic[sensor].occupied ? "detected" : "clear");
   }
-
-  Serial.println("---- ROOM PEOPLE COUNTS ----");
-
-for(uint8_t room = 0; room < ROOM_COUNT; room++)
-{
-
-  Serial.printf(
-    "%s | Check-ins: %d | Check-outs: %d | People: %d\n",
-    ROOM_NAMES[room],
-    roomCheckIns[room],
-    roomCheckOuts[room],
-    roomPeopleCount[room]
-  );
-
-}
   Serial.println();
 }
 
@@ -1608,35 +1517,12 @@ void setup() {
   printCurrentTimeLine();
 }
 
-void printPeopleCounts()
-{
-  Serial.println("---- PEOPLE COUNT ----");
-
-  for(int i = 0; i < ROOM_COUNT; i++)
-  {
-    Serial.printf(
-      "%s | People: %d | RFID Entries: %d | Ultrasonic Events: %d | Exits: %d\n",
-      ROOM_NAMES[i],
-      roomPeopleCount[i],
-      roomCheckIns[i],
-      roomUltrasonicCount[i],
-      roomCheckOuts[i]
-    );
-  }
-}
-
 void loop() {
   serviceSimulationClock();
   serviceRfidReader();
   serviceUltrasonicSensors();
-  updateExitCounter();
   serviceSerial();
   serviceRoomController();
   server.handleClient();
-  if(millis() - lastPeoplePrint > 2000)
-{
-  lastPeoplePrint = millis();
-  printPeopleCounts();
-}
   delay(2);
 }

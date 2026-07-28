@@ -10,9 +10,16 @@
 #define TRIG2 25
 #define ECHO2 26
 
+#define TRIG3 14
+#define ECHO3 12
+
 // Servo controlling airflow within Room 1
 const int ROOM1_SERVO_PIN = 13;
 Servo room1Servo;
+
+// Servo controlling airflow between Room 1 and Room 2
+const int ROOM_SELECTOR_SERVO_PIN = 15;
+Servo roomSelectorServo;
 
 const float HYSTERESIS = 2.0;
 
@@ -32,7 +39,16 @@ const bool SERIAL_PLOTTER = false;
 
 const float INITIAL_FILTERED_DISTANCE = 30.0;
 
-const float ROOM_MAX_DISTANCE = 15.0;
+const float MOVEMENT_THRESHOLD = 0.3;
+const unsigned long NO_MOVEMENT_TIMEOUT = 300000; // 5 minutes
+
+const float ROOM1_MIN_DISTANCE = 2.0;
+const float ROOM1_MAX_DISTANCE = 15.0;
+const float ROOM2_MIN_DISTANCE = 2.0;
+const float ROOM2_MAX_DISTANCE = 30.0;
+
+bool acOn = false;
+unsigned long lastMovementTime = 0;
 
 // Zone Structure
 
@@ -51,6 +67,7 @@ struct Zone
 
 Zone zone1;
 Zone zone2;
+Zone zone3;
 
 // Distance Reading
 
@@ -143,16 +160,41 @@ void updateOccupancy(Zone &zone, float maxDistance)
 
 // Process Sensor Reading
 
-void processReading(Zone &zone, float rawDistance, float maxDistance)
+void processReading(Zone &zone, float rawDistance, float minDistance, float maxDistance)
 {
   if (rawDistance < 0)
   {
     return;
   }
 
+  float oldFiltered = zone.filtered;
+
   zone.filtered = FILTER_ALPHA * rawDistance + (1.0 - FILTER_ALPHA) * zone.filtered;
 
+  if (zone.filtered >= minDistance && zone.filtered <= maxDistance && abs(zone.filtered - oldFiltered) >= MOVEMENT_THRESHOLD)
+  {
+    lastMovementTime = millis();
+  }
+
   updateOccupancy(zone, maxDistance);
+}
+
+void updateAC()
+{
+  if (millis() - lastMovementTime <= NO_MOVEMENT_TIMEOUT)
+  {
+    if (!acOn)
+    {
+      acOn = true;
+    }
+  }
+  else
+  {
+    if (acOn)
+    {
+      acOn = false;
+    }
+  }
 }
 
 // Setup
@@ -167,8 +209,14 @@ void setup()
   pinMode(TRIG2, OUTPUT);
   pinMode(ECHO2, INPUT);
 
+  pinMode(TRIG3, OUTPUT);
+  pinMode(ECHO3, INPUT);
+
   room1Servo.attach(ROOM1_SERVO_PIN);
   room1Servo.write(90);
+
+  roomSelectorServo.attach(ROOM_SELECTOR_SERVO_PIN);
+  roomSelectorServo.write(90);
 
   for (int i = 0; i < REQUIRED_OCCUPIED_VOTES * 2; i++)
   {
@@ -177,6 +225,9 @@ void setup()
 
     zone2.occupiedVoteTimes[i] = 0;
     zone2.emptyVoteTimes[i] = 0;
+
+    zone3.occupiedVoteTimes[i] = 0;
+    zone3.emptyVoteTimes[i] = 0;
   }
 }
 
@@ -190,8 +241,15 @@ void loop()
 
   float rawDistance2 = getDistance(TRIG2, ECHO2);
 
-  processReading(zone1, rawDistance1, ROOM_MAX_DISTANCE);
-  processReading(zone2, rawDistance2, ROOM_MAX_DISTANCE);
+  delayMicroseconds(SENSOR_DELAY);
+
+  float rawDistance3 = getDistance(TRIG3, ECHO3);
+
+  processReading(zone1, rawDistance1, ROOM1_MIN_DISTANCE, ROOM1_MAX_DISTANCE);
+  processReading(zone2, rawDistance2, ROOM1_MIN_DISTANCE, ROOM1_MAX_DISTANCE);
+  processReading(zone3, rawDistance3, ROOM2_MIN_DISTANCE, ROOM2_MAX_DISTANCE);
+
+  updateAC();
 
   if (SERIAL_PLOTTER)
   {
@@ -209,7 +267,13 @@ void loop()
     Serial.print(zone2.filtered);
     Serial.print(",");
 
-    Serial.println(ROOM_MAX_DISTANCE);
+    Serial.print(rawDistance3);
+    Serial.print(",");
+
+    Serial.print(zone3.filtered);
+    Serial.print(",");
+
+    Serial.println(ROOM1_MAX_DISTANCE);
   }
   else
   {
@@ -235,6 +299,17 @@ void loop()
     Serial.print("Zone 2 Occupied: ");
     Serial.println(zone2.occupied ? "YES" : "NO");
 
+    Serial.print("Zone 3 Raw: ");
+    Serial.print(rawDistance3, 1);
+    Serial.print(" cm\t");
+
+    Serial.print("Zone 3 Filtered: ");
+    Serial.print(zone3.filtered, 1);
+    Serial.print(" cm\t");
+
+    Serial.print("Zone 3 Occupied: ");
+    Serial.println(zone3.occupied ? "YES" : "NO");
+
     Serial.print("Room 1 Servo: ");
 
     if (zone1.occupied && !zone2.occupied)
@@ -252,6 +327,27 @@ void loop()
       Serial.println("MIDDLE");
       room1Servo.write(90);
     }
+
+    Serial.print("Room Selector Servo: ");
+
+    if ((zone1.occupied || zone2.occupied) && !zone3.occupied)
+    {
+      Serial.println("ROOM 1");
+      roomSelectorServo.write(135);
+    }
+    else if (!(zone1.occupied || zone2.occupied) && zone3.occupied)
+    {
+      Serial.println("ROOM 2");
+      roomSelectorServo.write(45);
+    }
+    else
+    {
+      Serial.println("MIDDLE");
+      roomSelectorServo.write(90);
+    }
+
+    Serial.print("AC: ");
+    Serial.println(acOn ? "ON" : "OFF");
 
     Serial.println("--------------------------------------");
   }
