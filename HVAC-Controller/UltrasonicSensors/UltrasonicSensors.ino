@@ -42,9 +42,7 @@ const float INITIAL_FILTERED_DISTANCE = 30.0;
 const float MOVEMENT_THRESHOLD = 0.3;
 const unsigned long NO_MOVEMENT_TIMEOUT = 300000; // 5 minutes
 
-const float ROOM1_MIN_DISTANCE = 2.0;
 const float ROOM1_MAX_DISTANCE = 15.0;
-const float ROOM2_MIN_DISTANCE = 2.0;
 const float ROOM2_MAX_DISTANCE = 30.0;
 
 bool acOn = false;
@@ -160,7 +158,7 @@ void updateOccupancy(Zone &zone, float maxDistance)
 
 // Process Sensor Reading
 
-void processReading(Zone &zone, float rawDistance, float minDistance, float maxDistance)
+void processReading(Zone &zone, float rawDistance, float maxDistance)
 {
   if (rawDistance < 0)
   {
@@ -171,7 +169,7 @@ void processReading(Zone &zone, float rawDistance, float minDistance, float maxD
 
   zone.filtered = FILTER_ALPHA * rawDistance + (1.0 - FILTER_ALPHA) * zone.filtered;
 
-  if (zone.filtered >= minDistance && zone.filtered <= maxDistance && abs(zone.filtered - oldFiltered) >= MOVEMENT_THRESHOLD)
+  if (zone.filtered <= maxDistance && abs(zone.filtered - oldFiltered) >= MOVEMENT_THRESHOLD)
   {
     lastMovementTime = millis();
   }
@@ -245,9 +243,9 @@ void loop()
 
   float rawDistance3 = getDistance(TRIG3, ECHO3);
 
-  processReading(zone1, rawDistance1, ROOM1_MIN_DISTANCE, ROOM1_MAX_DISTANCE);
-  processReading(zone2, rawDistance2, ROOM1_MIN_DISTANCE, ROOM1_MAX_DISTANCE);
-  processReading(zone3, rawDistance3, ROOM2_MIN_DISTANCE, ROOM2_MAX_DISTANCE);
+  processReading(zone1, rawDistance1, ROOM1_MAX_DISTANCE);
+  processReading(zone2, rawDistance2, ROOM1_MAX_DISTANCE);
+  processReading(zone3, rawDistance3, ROOM2_MAX_DISTANCE);
 
   updateAC();
 
