@@ -15,7 +15,7 @@
   MQTT topics this board SUBSCRIBES to (commands from the PC):
     hvac/servo/main           {"angle":135}
     hvac/servo/roomB          {"angle":45}
-    hvac/ac                   {"on":true}
+    hvac/ac                   {"duty":255}   (PWM duty, 0-255)
 */
 
 #include <SPI.h>
@@ -24,6 +24,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
+#include <DHT.h>
 #include "secrets.h"   // needs: ssid, password, mqtt_server, mqtt_port, mqtt_user, mqtt_pass
 
 // ---------------------------------------------------------------------------
@@ -43,8 +44,8 @@ struct AuthorizedCard {
 };
 
 const AuthorizedCard AUTHORIZED_CARDS[] = {
-  {"Person A", "39 74 FF 1F", 'A'},
-  {"Person B", "E3 67 6F 9E", 'B'}
+  {"Person A", "69 28 EE 1F", 'A'},
+  {"Person B", "E5 5C 71 9E", 'B'}
 };
 constexpr size_t AUTHORIZED_CARD_COUNT =
   sizeof(AUTHORIZED_CARDS) / sizeof(AUTHORIZED_CARDS[0]);
@@ -66,11 +67,27 @@ Servo room1Servo;
 int currentRoomBServoAngle = -1;
 
 // ---------------------------------------------------------------------------
-// Peltier power
+// Temperature sensors (DHT11) -- one per room, matching your wiring sheet
+// ---------------------------------------------------------------------------
+constexpr uint8_t DHT_ROOM1_PIN = 4;
+constexpr uint8_t DHT_ROOM2_PIN = 32;
+constexpr uint8_t DHT_TYPE = DHT11;
+
+DHT dhtRoom1(DHT_ROOM1_PIN, DHT_TYPE);
+DHT dhtRoom2(DHT_ROOM2_PIN, DHT_TYPE);
+
+constexpr unsigned long DHT_READ_INTERVAL_MS = 2000;  // DHT11 can't be read faster than ~1Hz
+unsigned long lastDhtReadMs = 0;
+
+// ---------------------------------------------------------------------------
+// Peltier power -- REAL PWM control (0-255 duty), matching how your
+// original Peltier characterization data was actually collected
 // ---------------------------------------------------------------------------
 constexpr uint8_t PELTIER_POWER_SIGNAL_PIN = 18;
-constexpr uint8_t PELTIER_ACTIVE_LEVEL = HIGH;
-constexpr uint8_t PELTIER_INACTIVE_LEVEL = LOW;
+constexpr uint8_t PELTIER_PWM_CHANNEL = 0;
+constexpr uint32_t PELTIER_PWM_FREQ_HZ = 5000;
+constexpr uint8_t PELTIER_PWM_RESOLUTION_BITS = 8;   // 0-255 duty range
+uint8_t currentPeltierDuty = 0;
 
 // ---------------------------------------------------------------------------
 // Three ultrasonic zones
@@ -91,8 +108,8 @@ const int SENSOR_DELAY = 500;
 const float MOVEMENT_THRESHOLD = 0.3F;
 const int REQUIRED_OCCUPIED_VOTES = 6;
 
-const float ROOM1_MAX_DISTANCE = 15.0F;   // Room B zones
-const float ROOM2_MAX_DISTANCE = 30.0F;   // Room A zone
+const float ROOM_A_MAX_DISTANCE = 15.0F;   // Room A zone
+const float ROOM_B_MAX_DISTANCE = 30.0F;   // Room B zones (left + right)
 
 struct Zone {
   float filtered = 30.0F;
@@ -117,6 +134,8 @@ const char *ZONE3_TOPIC = "hvac/ultrasonic/zone3";
 const char *MAIN_SERVO_TOPIC = "hvac/servo/main";
 const char *ROOMB_SERVO_TOPIC = "hvac/servo/roomB";
 const char *AC_TOPIC = "hvac/ac";
+const char *ROOM1_TEMP_TOPIC = "hvac/temp/room1";
+const char *ROOM2_TEMP_TOPIC = "hvac/temp/room2";
 
 void connectWifi() {
   WiFi.begin(ssid, password);
@@ -156,10 +175,12 @@ void mqttCallback(char *topic, byte *payload, unsigned int length) {
     int angle = msg.substring(idx + 1).toInt();
     setRoomBServoAngle(angle);
   } else if (t == AC_TOPIC) {
-    bool on = msg.indexOf("true") != -1;
-    digitalWrite(PELTIER_POWER_SIGNAL_PIN,
-                 on ? PELTIER_ACTIVE_LEVEL : PELTIER_INACTIVE_LEVEL);
-    Serial.printf("[AC] %s\n", on ? "ON" : "OFF");
+    int idx = msg.indexOf(':');
+    int duty = msg.substring(idx + 1).toInt();
+    duty = constrain(duty, 0, 255);
+    currentPeltierDuty = duty;
+    ledcWrite(PELTIER_PWM_CHANNEL, duty);
+    Serial.printf("[PELTIER] PWM duty -> %d/255\n", duty);
   }
 }
 
@@ -204,7 +225,14 @@ void serviceRfidReader() {
     rfidCardRemoved = true;
     return;
   }
-  if (!rfid.PICC_ReadCardSerial()) return;
+
+  Serial.println("[RFID] Card presence detected, attempting to read serial...");
+
+  if (!rfid.PICC_ReadCardSerial()) {
+    Serial.println("[RFID] Card detected but ReadCardSerial() FAILED -- "
+                    "antenna sees something, but couldn't read its UID.");
+    return;
+  }
 
   String scannedUid = readRfidUid();
   uint32_t nowMs = millis();
@@ -293,9 +321,40 @@ void serviceUltrasonicSensors() {
   delayMicroseconds(SENSOR_DELAY);
   float d3 = getDistance(TRIG3, ECHO3);
 
-  processReading(zone1, d1, ROOM2_MAX_DISTANCE, ZONE1_TOPIC);
-  processReading(zone2, d2, ROOM2_MAX_DISTANCE, ZONE2_TOPIC);
-  processReading(zone3, d3, ROOM1_MAX_DISTANCE, ZONE3_TOPIC);
+  processReading(zone1, d1, ROOM_B_MAX_DISTANCE, ZONE1_TOPIC);
+  processReading(zone2, d2, ROOM_B_MAX_DISTANCE, ZONE2_TOPIC);
+  processReading(zone3, d3, ROOM_A_MAX_DISTANCE, ZONE3_TOPIC);
+}
+
+// ---------------------------------------------------------------------------
+// Temperature sensors -- reads both DHT11s and publishes their readings
+// ---------------------------------------------------------------------------
+void serviceTemperatureSensors() {
+  unsigned long nowMs = millis();
+  if (nowMs - lastDhtReadMs < DHT_READ_INTERVAL_MS) return;
+  lastDhtReadMs = nowMs;
+
+  float temp1 = dhtRoom1.readTemperature();
+  float hum1 = dhtRoom1.readHumidity();
+  if (isnan(temp1) || isnan(hum1)) {
+    Serial.println("[TEMP] Room 1 DHT11 read failed (check wiring).");
+  } else {
+    String json = "{\"temp_c\":" + String(temp1, 1) +
+                  ",\"humidity\":" + String(hum1, 1) + "}";
+    mqttClient.publish(ROOM1_TEMP_TOPIC, json.c_str());
+    Serial.printf("[TEMP] Room 1: %.1f C, %.1f%% humidity (published)\n", temp1, hum1);
+  }
+
+  float temp2 = dhtRoom2.readTemperature();
+  float hum2 = dhtRoom2.readHumidity();
+  if (isnan(temp2) || isnan(hum2)) {
+    Serial.println("[TEMP] Room 2 DHT11 read failed (check wiring).");
+  } else {
+    String json = "{\"temp_c\":" + String(temp2, 1) +
+                  ",\"humidity\":" + String(hum2, 1) + "}";
+    mqttClient.publish(ROOM2_TEMP_TOPIC, json.c_str());
+    Serial.printf("[TEMP] Room 2: %.1f C, %.1f%% humidity (published)\n", temp2, hum2);
+  }
 }
 
 void setup() {
@@ -304,13 +363,39 @@ void setup() {
   SPI.begin(RFID_SCK_PIN, RFID_MISO_PIN, RFID_MOSI_PIN, RFID_SS_PIN);
   rfid.PCD_Init();
 
+  // Self-test: confirms the reader is actually responding over SPI,
+  // BEFORE you ever try scanning a card. Without this, a wiring problem
+  // looks identical to "just haven't scanned a card yet" -- total silence.
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  Serial.print("[RFID] MFRC522 firmware version register: 0x");
+  Serial.println(version, HEX);
+  if (version == 0x00 || version == 0xFF) {
+    Serial.println("[RFID] WARNING: reader is NOT responding. Check wiring:");
+    Serial.println("        SS=21 RST=22 SCK=5 MISO=19 MOSI=23, 3.3V power, common GND.");
+  } else {
+    Serial.println("[RFID] Reader detected and responding correctly.");
+  }
+
+  // Force maximum antenna gain -- SPI communication with the chip can work
+  // perfectly while the antenna itself is under-powered, which would make
+  // card detection unreliable or completely silent even though the reader
+  // chip itself is fine.
+  rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
+  Serial.println("[RFID] Antenna gain set to maximum.");
+
   roomSelectorServo.attach(ROOM_SELECTOR_SERVO_PIN);
   room1Servo.attach(ROOM1_SERVO_PIN);
   setServoAngle(90);
   setRoomBServoAngle(90);
 
-  pinMode(PELTIER_POWER_SIGNAL_PIN, OUTPUT);
-  digitalWrite(PELTIER_POWER_SIGNAL_PIN, PELTIER_INACTIVE_LEVEL);
+  dhtRoom1.begin();
+  dhtRoom2.begin();
+  Serial.println("[TEMP] DHT11 sensors initialized (Room 1 = GPIO4, Room 2 = GPIO32).");
+
+  ledcSetup(PELTIER_PWM_CHANNEL, PELTIER_PWM_FREQ_HZ, PELTIER_PWM_RESOLUTION_BITS);
+  ledcAttachPin(PELTIER_POWER_SIGNAL_PIN, PELTIER_PWM_CHANNEL);
+  ledcWrite(PELTIER_PWM_CHANNEL, 0);
+  Serial.println("[PELTIER] PWM channel configured, starting at duty 0.");
 
   connectWifi();
   espClient.setInsecure();
@@ -327,4 +412,13 @@ void loop() {
 
   serviceRfidReader();
   serviceUltrasonicSensors();
+  serviceTemperatureSensors();
+
+  // Temporary heartbeat -- confirms loop() is genuinely still running,
+  // rather than silently stuck or crashed somewhere.
+  static uint32_t lastHeartbeatMs = 0;
+  if (millis() - lastHeartbeatMs >= 3000) {
+    lastHeartbeatMs = millis();
+    Serial.println("[HEARTBEAT] loop() is running.");
+  }
 }
