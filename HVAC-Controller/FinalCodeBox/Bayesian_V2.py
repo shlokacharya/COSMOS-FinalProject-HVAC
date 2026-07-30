@@ -24,8 +24,8 @@ from flask import Flask, jsonify, Response
 # --- YOUR REAL HiveMQ Cloud credentials ---
 MQTT_HOST = "f13d1564bf5e4815830680c86f6f5ffe.s1.eu.hivemq.cloud"
 MQTT_PORT = 8883
-MQTT_USER = "Derek"
-MQTT_PASS = "DerekLovesForest"
+MQTT_USER = "HVAC-Project"
+MQTT_PASS = "PleaseWork123!!"
 
 CHECKIN_TOPIC = "hvac/checkin"
 ZONE1_TOPIC = "hvac/ultrasonic/zone1"   # Room B left
