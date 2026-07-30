@@ -8,9 +8,9 @@
 
   MQTT topics this board PUBLISHES (sensor events):
     hvac/checkin              {"room":"A"} or {"room":"B"}
-    hvac/ultrasonic/zone1     {"occupied":true/false}   (Room B - 2a)
-    hvac/ultrasonic/zone2     {"occupied":true/false}   (Room B - 2b)
-    hvac/ultrasonic/zone3     {"occupied":true/false}   (Room A - 1)
+    hvac/ultrasonic/zone1     {"occupied":true/false}   (Room B left)
+    hvac/ultrasonic/zone2     {"occupied":true/false}   (Room B right)
+    hvac/ultrasonic/zone3     {"occupied":true/false}   (Room A)
 
   MQTT topics this board SUBSCRIBES to (commands from the PC):
     hvac/servo/main           {"angle":135}
@@ -56,7 +56,7 @@ uint32_t lastRfidScanMs = 0;
 constexpr uint32_t SAME_CARD_COOLDOWN_MS = 2000;
 
 // ---------------------------------------------------------------------------
-// Airflow servos
+// Airflow servos (identical pins/angles to the original sketch)
 // ---------------------------------------------------------------------------
 const int ROOM_SELECTOR_SERVO_PIN = 25;
 Servo roomSelectorServo;
@@ -67,7 +67,7 @@ Servo room1Servo;
 int currentRoomBServoAngle = -1;
 
 // ---------------------------------------------------------------------------
-// Temperature sensors (DHT11)
+// Temperature sensors (DHT11) -- one per room, matching your wiring sheet
 // ---------------------------------------------------------------------------
 constexpr uint8_t DHT_ROOM1_PIN = 4;
 constexpr uint8_t DHT_ROOM2_PIN = 32;
@@ -76,22 +76,22 @@ constexpr uint8_t DHT_TYPE = DHT11;
 DHT dhtRoom1(DHT_ROOM1_PIN, DHT_TYPE);
 DHT dhtRoom2(DHT_ROOM2_PIN, DHT_TYPE);
 
-constexpr unsigned long DHT_READ_INTERVAL_MS = 2000;
+constexpr unsigned long DHT_READ_INTERVAL_MS = 2000;  // DHT11 can't be read faster than ~1Hz
 unsigned long lastDhtReadMs = 0;
 
 // ---------------------------------------------------------------------------
-// Peltier power -- REAL PWM control (0-255 duty)
+// Peltier power -- REAL PWM control (0-255 duty), matching how your
+// original Peltier characterization data was actually collected
 // ---------------------------------------------------------------------------
 constexpr uint8_t PELTIER_POWER_SIGNAL_PIN = 18;
+//constexpr uint8_t PELTIER_PWM_CHANNEL = 0;
 constexpr uint32_t PELTIER_PWM_FREQ_HZ = 5000;
-constexpr uint8_t PELTIER_PWM_RESOLUTION_BITS = 8;
+constexpr uint8_t PELTIER_PWM_RESOLUTION_BITS = 8;   // 0-255 duty range
 uint8_t currentPeltierDuty = 0;
 
 // ---------------------------------------------------------------------------
-// Three ultrasonic zones:
-// Zone 1 = 2a (Room B)
-// Zone 2 = 2b (Room B)
-// Zone 3 = 1  (Room A)
+// Three ultrasonic zones
+// zone1 = Room B left, zone2 = Room B right, zone3 = Room A
 // ---------------------------------------------------------------------------
 #define TRIG1 27
 #define ECHO1 33
@@ -101,15 +101,16 @@ uint8_t currentPeltierDuty = 0;
 #define ECHO3 34
 
 const float FILTER_ALPHA = 0.50F;
-const unsigned long SAMPLE_RATE = 1000;    // Reads once every 1000ms (1 second)
-const unsigned long ECHO_TIMEOUT = 25000;  // 25ms timeout (~4 meters)
+const unsigned long SAMPLE_RATE = 250;
+const unsigned long ECHO_TIMEOUT = 10000;
 const float SOUND_SPEED = 0.0343F;
-const int SENSOR_DELAY_MS = 30;             // 30ms gap between pings
-const int REQUIRED_OCCUPIED_VOTES = 2;     
-const float HYSTERESIS = 2.0F;
+const int SENSOR_DELAY = 500;
+const float MOVEMENT_THRESHOLD = 0.3F;
+const int REQUIRED_OCCUPIED_VOTES = 6;
+const float HYSTERESIS = 2.0;
 
-const float ROOM_A_MAX_DISTANCE = 15.0F;   // Room 1
-const float ROOM_B_MAX_DISTANCE = 30.0F;   // Room 2a & 2b
+const float ROOM_A_MAX_DISTANCE = 15.0F;   // Room A zone
+const float ROOM_B_MAX_DISTANCE = 30.0F;   // Room B zones (left + right)
 
 struct Zone {
   float filtered = 30.0F;
@@ -200,7 +201,7 @@ void connectMqtt() {
 }
 
 // ---------------------------------------------------------------------------
-// RFID handling
+// RFID handling -- publishes a check-in event on every valid scan
 // ---------------------------------------------------------------------------
 String readRfidUid() {
   String uid = "";
@@ -229,7 +230,8 @@ void serviceRfidReader() {
   Serial.println("[RFID] Card presence detected, attempting to read serial...");
 
   if (!rfid.PICC_ReadCardSerial()) {
-    Serial.println("[RFID] ReadCardSerial() FAILED.");
+    Serial.println("[RFID] Card detected but ReadCardSerial() FAILED -- "
+                    "antenna sees something, but couldn't read its UID.");
     return;
   }
 
@@ -264,7 +266,8 @@ void serviceRfidReader() {
 }
 
 // ---------------------------------------------------------------------------
-// Ultrasonic zones
+// Ultrasonic zones -- publishes only on occupied-state CHANGES, using the
+// same filtering + vote-based hysteresis as the original sketch
 // ---------------------------------------------------------------------------
 float getDistance(int trigPin, int echoPin) {
   digitalWrite(trigPin, LOW);
@@ -277,15 +280,19 @@ float getDistance(int trigPin, int echoPin) {
   return duration * SOUND_SPEED / 2.0F;
 }
 
-void processReading(Zone &zone, float rawDistance, float maxDistance, const char *topic, const char *zoneLabel) {
+void processReading(Zone &zone, float rawDistance, float maxDistance, const char *topic) {
   if (rawDistance < 0.0F) return;
 
+  float oldFiltered = zone.filtered;
   zone.filtered = FILTER_ALPHA * rawDistance + (1.0F - FILTER_ALPHA) * zone.filtered;
 
-  bool targetNear = zone.filtered <= (maxDistance - HYSTERESIS);
+  bool movementDetected =
+    zone.filtered <= (maxDistance - HYSTERESIS) &&
+    fabs(zone.filtered - oldFiltered) >= MOVEMENT_THRESHOLD;
+
   bool wasOccupied = zone.occupied;
 
-  if (targetNear) {
+  if (movementDetected) {
     zone.nearVotes++;
     zone.clearVotes = 0;
   } else if (zone.filtered > maxDistance) {
@@ -299,8 +306,8 @@ void processReading(Zone &zone, float rawDistance, float maxDistance, const char
   if (zone.occupied != wasOccupied) {
     String json = String("{\"occupied\":") + (zone.occupied ? "true" : "false") + "}";
     mqttClient.publish(topic, json.c_str());
-    Serial.printf(">>>> [STATE CHANGE] Zone %s -> %s (PUBLISHED) <<<<\n", 
-                  zoneLabel, zone.occupied ? "occupied" : "clear");
+    Serial.printf("[ULTRASONIC] %s -> %s (published)\n", topic,
+                  zone.occupied ? "occupied" : "clear");
   }
 }
 
@@ -309,24 +316,20 @@ void serviceUltrasonicSensors() {
   if (nowMs - lastUltrasonicSampleMs < SAMPLE_RATE) return;
   lastUltrasonicSampleMs = nowMs;
 
-  float d1 = getDistance(TRIG1, ECHO1); // Zone 2a
-  delay(SENSOR_DELAY_MS);
-  
-  float d2 = getDistance(TRIG2, ECHO2); // Zone 2b
-  delay(SENSOR_DELAY_MS);
-  
-  float d3 = getDistance(TRIG3, ECHO3); // Zone 1
+  float d1 = getDistance(TRIG1, ECHO1);
+  delayMicroseconds(SENSOR_DELAY);
+  float d2 = getDistance(TRIG2, ECHO2);
+  delayMicroseconds(SENSOR_DELAY);
+  float d3 = getDistance(TRIG3, ECHO3);
+  Serial.printf("Raw distances: Z1=%.2f cm, Z2=%.2f cm, Z3=%.2f cm\n", d1, d2, d3);
 
-  // Clean serial log showing 2a, 2b, and 1 respectively
-  Serial.printf("[ULTRASONIC] Distances: Zone 2a=%.1f cm | Zone 2b=%.1f cm | Zone 1=%.1f cm\n", d1, d2, d3);
-
-  processReading(zone1, d1, ROOM_B_MAX_DISTANCE, ZONE1_TOPIC, "2a");
-  processReading(zone2, d2, ROOM_B_MAX_DISTANCE, ZONE2_TOPIC, "2b");
-  processReading(zone3, d3, ROOM_A_MAX_DISTANCE, ZONE3_TOPIC, "1");
+  processReading(zone1, d1, ROOM_B_MAX_DISTANCE, ZONE1_TOPIC);
+  processReading(zone2, d2, ROOM_B_MAX_DISTANCE, ZONE2_TOPIC);
+  processReading(zone3, d3, ROOM_A_MAX_DISTANCE, ZONE3_TOPIC);
 }
 
 // ---------------------------------------------------------------------------
-// Temperature sensors
+// Temperature sensors -- reads both DHT11s and publishes their readings
 // ---------------------------------------------------------------------------
 void serviceTemperatureSensors() {
   unsigned long nowMs = millis();
@@ -335,36 +338,60 @@ void serviceTemperatureSensors() {
 
   float temp1 = dhtRoom1.readTemperature();
   float hum1 = dhtRoom1.readHumidity();
-  if (!isnan(temp1) && !isnan(hum1)) {
-    String json = "{\"temp_c\":" + String(temp1, 1) + ",\"humidity\":" + String(hum1, 1) + "}";
+  if (isnan(temp1) || isnan(hum1)) {
+    Serial.println("[TEMP] Room 1 DHT11 read failed (check wiring).");
+  } else {
+    String json = "{\"temp_c\":" + String(temp1, 1) +
+                  ",\"humidity\":" + String(hum1, 1) + "}";
     mqttClient.publish(ROOM1_TEMP_TOPIC, json.c_str());
+    Serial.printf("[TEMP] Room 1: %.1f C, %.1f%% humidity (published)\n", temp1, hum1);
   }
 
   float temp2 = dhtRoom2.readTemperature();
   float hum2 = dhtRoom2.readHumidity();
-  if (!isnan(temp2) && !isnan(hum2)) {
-    String json = "{\"temp_c\":" + String(temp2, 1) + ",\"humidity\":" + String(hum2, 1) + "}";
+  if (isnan(temp2) || isnan(hum2)) {
+    Serial.println("[TEMP] Room 2 DHT11 read failed (check wiring).");
+  } else {
+    String json = "{\"temp_c\":" + String(temp2, 1) +
+                  ",\"humidity\":" + String(hum2, 1) + "}";
     mqttClient.publish(ROOM2_TEMP_TOPIC, json.c_str());
+    Serial.printf("[TEMP] Room 2: %.1f C, %.1f%% humidity (published)\n", temp2, hum2);
   }
 }
 
 void setup() {
-  Serial.begin(115200);
-
   pinMode(TRIG1, OUTPUT);
   pinMode(ECHO1, INPUT);
+
   pinMode(TRIG2, OUTPUT);
   pinMode(ECHO2, INPUT);
+
   pinMode(TRIG3, OUTPUT);
   pinMode(ECHO3, INPUT);
-
-  digitalWrite(TRIG1, LOW);
-  digitalWrite(TRIG2, LOW);
-  digitalWrite(TRIG3, LOW);
+  Serial.begin(115200);
 
   SPI.begin(RFID_SCK_PIN, RFID_MISO_PIN, RFID_MOSI_PIN, RFID_SS_PIN);
   rfid.PCD_Init();
+
+  // Self-test: confirms the reader is actually responding over SPI,
+  // BEFORE you ever try scanning a card. Without this, a wiring problem
+  // looks identical to "just haven't scanned a card yet" -- total silence.
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  Serial.print("[RFID] MFRC522 firmware version register: 0x");
+  Serial.println(version, HEX);
+  if (version == 0x00 || version == 0xFF) {
+    Serial.println("[RFID] WARNING: reader is NOT responding. Check wiring:");
+    Serial.println("        SS=21 RST=22 SCK=5 MISO=19 MOSI=23, 3.3V power, common GND.");
+  } else {
+    Serial.println("[RFID] Reader detected and responding correctly.");
+  }
+
+  // Force maximum antenna gain -- SPI communication with the chip can work
+  // perfectly while the antenna itself is under-powered, which would make
+  // card detection unreliable or completely silent even though the reader
+  // chip itself is fine.
   rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
+  Serial.println("[RFID] Antenna gain set to maximum.");
 
   roomSelectorServo.attach(ROOM_SELECTOR_SERVO_PIN);
   room1Servo.attach(ROOM1_SERVO_PIN);
@@ -373,9 +400,11 @@ void setup() {
 
   dhtRoom1.begin();
   dhtRoom2.begin();
+  Serial.println("[TEMP] DHT11 sensors initialized (Room 1 = GPIO4, Room 2 = GPIO32).");
 
   ledcAttach(PELTIER_POWER_SIGNAL_PIN, PELTIER_PWM_FREQ_HZ, PELTIER_PWM_RESOLUTION_BITS);
   ledcWrite(PELTIER_POWER_SIGNAL_PIN, 0);
+  Serial.println("[PELTIER] PWM configured, starting at duty 0.");
 
   connectWifi();
   espClient.setInsecure();
@@ -383,7 +412,7 @@ void setup() {
   mqttClient.setCallback(mqttCallback);
   connectMqtt();
 
-  Serial.println("Hardware bridge ready.");
+  Serial.println("Hardware bridge ready. All decisions now made on your PC.");
 }
 
 void loop() {
@@ -393,4 +422,12 @@ void loop() {
   serviceRfidReader();
   serviceUltrasonicSensors();
   serviceTemperatureSensors();
+
+  // Temporary heartbeat -- confirms loop() is genuinely still running,
+  // rather than silently stuck or crashed somewhere.
+  static uint32_t lastHeartbeatMs = 0;
+  if (millis() - lastHeartbeatMs >= 3000) {
+    lastHeartbeatMs = millis();
+    Serial.println("[HEARTBEAT] loop() is running.");
+  }
 }

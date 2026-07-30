@@ -1,4 +1,4 @@
-/*
+  /*
   Two-room Bayesian HVAC controller for an ESP32
 
   For now, RFID check-ins are simulated through Serial Monitor:

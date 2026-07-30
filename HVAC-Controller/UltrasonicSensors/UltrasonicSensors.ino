@@ -6,12 +6,10 @@
 
 #define TRIG1 27
 #define ECHO1 33
-
-#define TRIG2 25
-#define ECHO2 26
-
+#define TRIG2 12
+#define ECHO2 35
 #define TRIG3 14
-#define ECHO3 12
+#define ECHO3 34
 
 // Servo controlling airflow within Room 1
 const int ROOM1_SERVO_PIN = 13;
@@ -34,7 +32,7 @@ const int TRIGGER_PULSE_TIME = 10;
 const unsigned long ECHO_TIMEOUT = 10000;
 const float SOUND_SPEED = 0.0343;
 const int SENSOR_DELAY = 500;
-
+ 
 const bool SERIAL_PLOTTER = false;
 
 const float INITIAL_FILTERED_DISTANCE = 30.0;
