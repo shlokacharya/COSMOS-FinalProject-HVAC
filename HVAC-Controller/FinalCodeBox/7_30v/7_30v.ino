@@ -320,10 +320,15 @@ void processReading(Zone &zone, float rawDistance, float maxDistance, bool useHy
   if (occupiedVotes >= REQUIRED_OCCUPIED_VOTES) zone.occupied = true;
   if (emptyVotes >= REQUIRED_OCCUPIED_VOTES) zone.occupied = false;
 
+  // Publish every ultrasonic sample
+  String json = String("{\"occupied\":") + (zone.occupied ? "true" : "false") + "}";
+  mqttClient.publish(topic, json.c_str());
+
+  // Only print when the state actually changes
   if (zone.occupied != previousState) {
-    String json = String("{\"occupied\":") + (zone.occupied ? "true" : "false") + "}";
-    mqttClient.publish(topic, json.c_str());
-    Serial.printf("[STATE CHANGE] Zone %s -> %s\n", zoneLabel, zone.occupied ? "occupied" : "clear");
+    Serial.printf("[STATE CHANGE] Zone %s -> %s\n",
+                  zoneLabel,
+                  zone.occupied ? "occupied" : "clear");
   }
 }
 
@@ -391,8 +396,8 @@ void setup() {
 
   roomSelectorServo.attach(ROOM_SELECTOR_SERVO_PIN);
   room1Servo.attach(ROOM1_SERVO_PIN);
-  setServoAngle(90);
-  setRoomBServoAngle(90);
+  setServoAngle(60);
+  setRoomBServoAngle(60);
 
   for (int i = 0; i < REQUIRED_OCCUPIED_VOTES * 2; i++) {
     zone1.occupiedVoteTimes[i] = 0;
