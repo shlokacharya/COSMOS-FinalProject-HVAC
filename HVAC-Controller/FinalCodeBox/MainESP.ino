@@ -44,8 +44,8 @@ struct AuthorizedCard {
 };
 
 const AuthorizedCard AUTHORIZED_CARDS[] = {
-  {"Person A", "69 28 EE 1F", 'A'},
-  {"Person B", "E5 5C 71 9E", 'B'}
+  {"Person A", "39 74 FF 1F", 'A'},
+  {"Person B", "E3 67 6F 9E", 'B'}
 };
 constexpr size_t AUTHORIZED_CARD_COUNT =
   sizeof(AUTHORIZED_CARDS) / sizeof(AUTHORIZED_CARDS[0]);
