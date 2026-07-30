@@ -60,13 +60,13 @@ FORGETTING_FACTOR = 0.90
 START_THRESHOLD = 0.20
 PRESTART_LEAD_MINUTES = 30
 
-SERVO_ROOM_A_ANGLE = 135
-SERVO_ROOM_B_ANGLE = 45
-SERVO_BOTH_ANGLE = 90
+SERVO_ROOM_A_ANGLE = 85
+SERVO_ROOM_B_ANGLE = 35
+SERVO_BOTH_ANGLE = 60
 
-ROOMB_LEFT_ANGLE = 135
-ROOMB_RIGHT_ANGLE = 45
-ROOMB_BOTH_ANGLE = 90
+ROOMB_LEFT_ANGLE = 85
+ROOMB_RIGHT_ANGLE = 35
+ROOMB_BOTH_ANGLE = 60
 
 # ---------------------------------------------------------------------------
 # Model state -- alpha/beta per room per slot (single repeating day pattern,
