@@ -406,8 +406,8 @@ void setup() {
 
   roomSelectorServo.attach(ROOM_SELECTOR_SERVO_PIN);
   room1Servo.attach(ROOM1_SERVO_PIN);
-  setServoAngle(90);
-  setRoomBServoAngle(90);
+  setServoAngle(60);
+  setRoomBServoAngle(60);
 
   for (int i = 0; i < REQUIRED_OCCUPIED_VOTES * 2; i++) {
     zone1.occupiedVoteTimes[i] = 0;
