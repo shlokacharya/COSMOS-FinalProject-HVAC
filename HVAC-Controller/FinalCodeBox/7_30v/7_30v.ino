@@ -198,7 +198,7 @@ void mqttCallback(char *topic, byte *payload, unsigned int length) {
       duty = constrain(duty, 0, 255);    
       currentPeltierDuty = duty;
       ledcWrite(PELTIER_POWER_SIGNAL_PIN, duty);
-      Serial.printf("[PELTIER] PWM duty -> %d/255\n", duty) 
+      Serial.printf("[PELTIER] PWM duty -> %d/255\n", duty);
     }
   }
 }
@@ -393,7 +393,7 @@ void serviceTemperatureSensors() {
   {
       ter2 = temp2 - temp2Target;
       Integ_ter2 += ter2;
-      int duty = int(Kp*ter + Ki*Integ_ter);
+      int duty = int(Kp*ter2 + Ki*Integ_ter2);
       if(duty > 255) {
         duty = 255;
       }
