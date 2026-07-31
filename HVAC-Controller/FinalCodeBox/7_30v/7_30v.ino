@@ -55,6 +55,17 @@ bool rfidCardRemoved = true;
 uint32_t lastRfidScanMs = 0;
 constexpr uint32_t SAME_CARD_COOLDOWN_MS = 2000;
 
+//---------
+// Peltier PID
+//
+const int swPIDinESP = 1;
+const int Kp = 200;
+const int Ki = 2;
+const int Kd = 0;
+float Integ_ter2 = 0;
+float ter2 = 0;
+float temp2Target = 24.5;
+
 // ---------------------------------------------------------------------------
 // Airflow servos
 // ---------------------------------------------------------------------------
@@ -166,6 +177,7 @@ void setRoomBServoAngle(int angle) {
   Serial.printf("[SERVO] Room B split -> %d degrees\n", angle);
 }
 
+
 void mqttCallback(char *topic, byte *payload, unsigned int length) {
   String msg;
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
@@ -181,11 +193,13 @@ void mqttCallback(char *topic, byte *payload, unsigned int length) {
     setRoomBServoAngle(angle);
   } else if (t == AC_TOPIC) {
     int idx = msg.indexOf(':');
-    int duty = msg.substring(idx + 1).toInt();
-    duty = constrain(duty, 0, 255);
-    currentPeltierDuty = duty;
-    ledcWrite(PELTIER_POWER_SIGNAL_PIN, duty);
-    Serial.printf("[PELTIER] PWM duty -> %d/255\n", duty);
+    if (!swPIDinESP){
+      int duty = msg.substring(idx + 1).toInt();
+      duty = constrain(duty, 0, 255);    
+      currentPeltierDuty = duty;
+      ledcWrite(PELTIER_POWER_SIGNAL_PIN, duty);
+      Serial.printf("[PELTIER] PWM duty -> %d/255\n", duty) 
+    }
   }
 }
 
@@ -368,12 +382,27 @@ void serviceTemperatureSensors() {
     mqttClient.publish(ROOM1_TEMP_TOPIC, json.c_str());
   }
 
+  
   float temp2 = dhtRoom2.readTemperature();
   float hum2 = dhtRoom2.readHumidity();
   if (!isnan(temp2) && !isnan(hum2)) {
     String json = "{\"temp_c\":" + String(temp2, 1) + ",\"humidity\":" + String(hum2, 1) + "}";
     mqttClient.publish(ROOM2_TEMP_TOPIC, json.c_str());
   }
+  if (swPIDinESP)
+  {
+      ter2 = temp2 - temp2Target;
+      Integ_ter2 += ter2;
+      int duty = int(Kp*ter + Ki*Integ_ter);
+      if(duty > 255) {
+        duty = 255;
+      }
+      if(duty < 0) {
+        duty = 0;
+      } 
+      ledcWrite(PELTIER_POWER_SIGNAL_PIN, duty);
+      Serial.printf("[PELTIER] PWM duty -> %d/255\n", duty) 
+    }
 }
 
 void setup() {
